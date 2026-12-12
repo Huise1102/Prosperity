@@ -1,0 +1,4 @@
+# pnpm 12 起：构建脚本白名单写在这里（package.json 的 pnpm 字段已不再读取）
+# 之前 pnpm 自动生成了 allowBuilds 模板，这里显式允许 esbuild（vite 依赖它）
+allowBuilds:
+  esbuild: true

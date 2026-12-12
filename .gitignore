@@ -1,0 +1,25 @@
+# ── Python ──────────────────────────────
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# ── Node ────────────────────────────────
+node_modules/
+frontend/dist/
+.pnpm-store/
+
+# ── 本地数据与密钥（绝不入库）────────────
+.env
+.env.local
+data/
+*.db
+*.db-journal
+*.log
+
+# ── 编辑器 / 系统 ────────────────────────
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+.screenshots/

@@ -1,0 +1,78 @@
+# 模型清单 —— 加一个后端 = 加一段 YAML，不改代码
+#
+# 约定：
+#   kind: ollama-native  → 走原生 /api/chat（能传 num_ctx，长上下文不失忆）
+#   kind: openai-compat  → 走 /v1/chat/completions（AutoDL vLLM / DeepSeek / OpenAI 通用）
+#   ${VAR} / ${VAR:-默认值} 会从环境变量（含 .env）插值；缺失且无默认值 → 启动即报错
+#
+# 实测环境（2026-12-12）：
+#   本机  : RTX 4060 Laptop 8G · Ollama 已装（0.40.x），模型需自行 ollama pull
+#   云端  : AutoDL 4080 SUPER 32G · vLLM 0.34.0 · Qwen3-30B-A3B-GPTQ-Int4
+#           served-model-name=qwen3-30b-a3b · max-model-len=8192 · host=127.0.0.1:8000
+#           → 隧道映射到本地 18000（本地 8000 留给 harness 自己），且未开 reasoning parser
+
+default: local/deepseek-r1-7b
+
+providers:
+  - id: local
+    label: 本地 Ollama
+    kind: ollama-native
+    base_url: ${OLLAMA_BASE_URL:-http://127.0.0.1:11434}
+    keep_alive: 30m
+    models:
+      - id: local/deepseek-r1-7b
+        model: deepseek-r1:7b
+        label: DeepSeek-R1 7B（蒸馏 Qwen）
+        context_window: 8192
+        temperature: 0.6
+        max_tokens: 2048
+        thinking: true
+        system_prompt: 你是一个简洁、准确的中文助手。回答用中文，先给结论再给理由。
+
+      - id: local/deepseek-r1-1.5b
+        model: deepseek-r1:1.5b
+        label: DeepSeek-R1 1.5B（轻量兜底）
+        context_window: 8192
+        temperature: 0.6
+        max_tokens: 1024
+        thinking: true
+
+  - id: cloud
+    label: 云端 GPU（AutoDL）
+    kind: openai-compat
+    base_url: ${AUTODL_BASE_URL:-http://127.0.0.1:18000/v1}
+    api_key: ${AUTODL_API_KEY:-EMPTY}
+    timeout: 180
+    models:
+      - id: cloud/qwen3-30b-a3b
+        model: ${AUTODL_MODEL_NAME:-qwen3-30b-a3b}
+        label: Qwen3-30B-A3B（MoE，INT4）
+        context_window: 8192          # 实测 = --max-model-len；探活时会被 /v1/models 覆盖
+        temperature: 0.7
+        max_tokens: 1024
+        thinking: false               # 起服务时没加 --reasoning-parser，思考会漏进正文
+        extra_body:
+          chat_template_kwargs:
+            enable_thinking: false
+
+  - id: api
+    label: 云端 API
+    kind: openai-compat
+    base_url: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com/v1}
+    api_key: ${DEEPSEEK_API_KEY:-}     # 留空 = 未配置，探活直接标红而不发请求
+    timeout: 120
+    models:
+      - id: api/deepseek-chat
+        model: deepseek-chat
+        label: DeepSeek Chat
+        context_window: 65536
+        temperature: 0.7
+        max_tokens: 2048
+
+      - id: api/deepseek-reasoner
+        model: deepseek-reasoner
+        label: DeepSeek Reasoner（R1）
+        context_window: 65536
+        temperature: 0.6
+        max_tokens: 2048
+        thinking: true

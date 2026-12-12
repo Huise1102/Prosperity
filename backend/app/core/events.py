@@ -1,0 +1,89 @@
+"""统一事件模型：所有后端都归一化成这串事件，业务层只认事件不认 provider。"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass
+from typing import Any, ClassVar
+
+SSE_HEADERS = {
+    "Cache-Control": "no-cache, no-transform",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
+
+
+@dataclass(slots=True)
+class Event:
+    TYPE: ClassVar[str] = "event"
+
+    def payload(self) -> dict[str, Any]:
+        return {"type": self.TYPE, **asdict(self)}
+
+
+@dataclass(slots=True)
+class Start(Event):
+    TYPE: ClassVar[str] = "start"
+    run_id: str
+    model_id: str
+    model: str
+
+
+@dataclass(slots=True)
+class TextDelta(Event):
+    TYPE: ClassVar[str] = "text"
+    text: str
+
+
+@dataclass(slots=True)
+class ReasoningDelta(Event):
+    TYPE: ClassVar[str] = "reasoning"
+    text: str
+
+
+@dataclass(slots=True)
+class ToolCall(Event):
+    TYPE: ClassVar[str] = "tool_call"
+    id: str
+    name: str
+    args: str          # 原始 JSON 字符串（分片已按 index 合并）
+
+
+@dataclass(slots=True)
+class ToolResult(Event):
+    TYPE: ClassVar[str] = "tool_result"
+    id: str
+    ok: bool
+    content: str
+
+
+@dataclass(slots=True)
+class Usage(Event):
+    TYPE: ClassVar[str] = "usage"
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    ttft_ms: int = 0
+
+
+@dataclass(slots=True)
+class End(Event):
+    TYPE: ClassVar[str] = "end"
+    reason: str = "stop"           # stop | length | aborted | error
+    elapsed_ms: int = 0
+
+
+@dataclass(slots=True)
+class ErrorEvent(Event):
+    TYPE: ClassVar[str] = "error"
+    code: str
+    message: str
+    detail: str = ""
+    hint: str = ""
+
+
+def encode(ev: Event) -> str:
+    """编码为一条 SSE 消息。"""
+    return f"event: {ev.TYPE}\ndata: {json.dumps(ev.payload(), ensure_ascii=False)}\n\n"
+
+
+PING = ": ping\n\n"
