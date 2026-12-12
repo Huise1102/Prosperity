@@ -133,7 +133,21 @@ $env:JAVA_HOME="<JDK21 路径>"; $env:ANDROID_HOME="$env:LOCALAPPDATA\Android\Sd
 注意：
 - 明文 HTTP 已在 `AndroidManifest.xml` 开 `usesCleartextTraffic`，`capacitor.config.ts` 里 `cleartext: true` + `allowMixedContent: true`；否则 WebView 会静默拒绝请求。
 - 后端 CORS 已放行私网段（`10/8`、`192.168/16`、`172.16/12`）与 `capacitor://localhost`，无需手改。
-- Windows 防火墙首次会弹窗，选「允许专用网络」；手机与电脑必须在同一个 WiFi（不要用访客网络，通常隔离）。
+- Windows 防火墙首次会弹窗，选「允许专用网络」；手机与电脑必须在同一个 WiFi（不要用访客网络，通常隔离）。如果连不上且没弹窗，用**管理员** PowerShell 手动放行：
+  ```powershell
+  New-NetFirewallRule -DisplayName "Prosperity Harness 8000" -Direction Inbound -Protocol TCP -LocalPort 8000 -Action Allow -Profile Private
+  ```
+- 手机装的 APK 是 **debug 签名**，够自己用；上架需要正式签名。
+
+## 踩过的构建坑（省你一次排查）
+
+| 现象 | 原因 | 处置 |
+| --- | --- | --- |
+| `[fatal] Capacitor CLI requires NodeJS >=24` | Capacitor 9 要求 Node 24，本机是 22 | 用 **Capacitor 7** |
+| Gradle 卡在 `services.gradle.org` 超时 | 官方分发源国内基本下不动 | `gradle-wrapper.properties` 换成 `repo.huaweicloud.com/gradle/...` |
+| Adoptium 下 JDK 只有 ~700 B/s | 官方源被限速 | 换华为云 `repo.huaweicloud.com/openjdk/`（192MB/17s） |
+| `.ps1` 脚本报 `Missing closing '}'` | PowerShell 5.1 把无 BOM 的 UTF-8 当 GBK，中文注释会吞掉引号 | 脚本统一存成 **UTF-8 with BOM** |
+| `pnpm install` 报 `ERR_PNPM_IGNORED_BUILDS` | pnpm 12 默认不执行依赖的构建脚本 | 在 `pnpm-workspace.yaml` 里 `allowBuilds`（`esbuild` / `electron`） |
 
 ## 已知约束（实测）
 

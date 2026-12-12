@@ -1,4 +1,4 @@
-# 三层连通性冒烟：本地 Ollama / AutoDL vLLM(隧道) / 云端 API
+﻿# 三层连通性冒烟：本地 Ollama / AutoDL vLLM(隧道) / 云端 API
 # 用法： .\scripts\smoke.ps1
 $ErrorActionPreference = "Continue"
 
