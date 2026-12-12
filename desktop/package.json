@@ -18,11 +18,14 @@
     "appId": "com.prosperity.harness",
     "productName": "Prosperity Harness",
     "directories": {
-      "output": "release"
+      "output": "release",
+      "buildResources": "build"
     },
     "files": [
       "main.cjs",
-      "package.json"
+      "package.json",
+      "build/icon.ico",
+      "build/icon-256.png"
     ],
     "extraResources": [
       {
@@ -35,13 +38,17 @@
       }
     ],
     "win": {
+      "icon": "build/icon.ico",
       "target": [
         "nsis"
       ]
     },
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Prosperity Harness"
     }
   }
 }

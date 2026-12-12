@@ -13,6 +13,7 @@ const PORT = Number(process.env.HARNESS_PORT || 8765);
 const URL = `http://127.0.0.1:${PORT}/`;
 const SMOKE = process.argv.includes("--smoke");
 const SMOKE_OUT = process.env.HARNESS_SMOKE_OUT || path.join(ROOT, ".screenshots", "desktop-smoke.png");
+const ICON = path.join(__dirname, "build", "icon-256.png");
 
 let backend = null;
 let win = null;
@@ -195,6 +196,7 @@ async function createWindow() {
     minHeight: 600,
     backgroundColor: "#0b0d12",
     title: "Prosperity Harness",
+    icon: fs.existsSync(ICON) ? ICON : undefined,
     show: false,
     autoHideMenuBar: false,
     webPreferences: {
@@ -249,6 +251,8 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.whenReady().then(async () => {
+    // 让任务栏把窗口归到这个 AppID 下，图标才不会显示成 electron 默认图标
+    app.setAppUserModelId("com.prosperity.harness");
     buildMenu();
     startBackend();
     await createWindow();

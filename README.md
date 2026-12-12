@@ -110,6 +110,19 @@ pnpm dist                    # 打包成 Windows 安装包（产物在 desktop/r
 - 后端解释器按顺序找：`HARNESS_PYTHON` 环境变量 → 项目 `.venv` → PATH 里的 `python`。所以**换机器要先建 venv**；要分发给别人装，得先把 Python 用 PyInstaller 打成 exe（还没做，属于"真发布"那一步）。
 - 窗口尺寸会被记住（`%APPDATA%/Prosperity Harness/window-state.json`）。
 
+### 图标与快捷方式
+
+```powershell
+.\scripts\create-shortcut.ps1          # 建桌面 + 开始菜单快捷方式（带自定义图标）
+.\scripts\create-shortcut.ps1 -Remove  # 删掉
+```
+
+- 图标文件：`desktop/build/icon.ico`（内含 **16/24/32/40/48/64/96/128/256** 九个尺寸，Explorer、任务栏、Alt-Tab 各取所需）、`icon-256.png`（窗口图标）。
+- 双击快捷方式**不会弹黑框**：快捷方式直接指向 `electron.exe` 并把 `desktop/` 作为参数传进去。实测点开 → 窗口标题 `Prosperity Harness`、后端自动起在 8765、关掉后进程与端口都干净。
+- 窗口图标和任务栏图标走 `app.setAppUserModelId("com.prosperity.harness")`，不会显示成 Electron 默认图标。
+- 注意：快捷方式里写的是 `node_modules\electron\dist\electron.exe` 的绝对路径，**升级 Electron 或换目录后要重新跑一次脚本**。
+- `pnpm dist` 打 NSIS 安装包时会自动创建同名桌面/开始菜单快捷方式（`createDesktopShortcut: true`），图标同样来自 `desktop/build/icon.ico`。
+
 ## 手机版（Android APK / Capacitor）
 
 手机是**薄客户端**：同一份前端打进 WebView，连你电脑上的 harness（旧手机连不上 127.0.0.1，所以必须先开局域网服务）。
