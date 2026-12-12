@@ -1,10 +1,11 @@
 import type { HarnessEvent, ModelInfo, Session } from "../types";
+import { getServerUrl } from "../config";
 
-/** 同源部署时 base 为空；vite dev 时由 proxy 转给 8000 */
-const BASE = "";
+/** 同源部署时为空；手机 App 里是用户在设置里填的局域网地址 */
+const base = () => getServerUrl();
 
 async function json<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(BASE + url, init);
+  const res = await fetch(base() + url, init);
   if (!res.ok) {
     const text = await res.text();
     throw new Error(`${res.status} ${text.slice(0, 300)}`);
@@ -40,7 +41,7 @@ export async function fetchMessages(
 
 export async function cancelRun(runId: string): Promise<void> {
   try {
-    await fetch(`${BASE}/api/chat/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
+    await fetch(`${base()}/api/chat/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
   } catch {
     /* 尽力而为：断开连接本身也会取消 */
   }
@@ -77,7 +78,7 @@ export async function* streamChat(
   body: { input: string; session_id?: string | null; model_id?: string },
   opts: StreamOptions,
 ): AsyncGenerator<HarnessEvent> {
-  const res = await fetch(`${BASE}/api/chat`, {
+  const res = await fetch(`${base()}/api/chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),

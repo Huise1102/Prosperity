@@ -23,3 +23,19 @@ data/
 .DS_Store
 Thumbs.db
 .screenshots/
+
+# ── 桌面壳（Electron）────────────────────
+desktop/release/
+desktop/dist/
+
+# ── Android（Capacitor）──────────────────
+frontend/android/.gradle/
+frontend/android/build/
+frontend/android/app/build/
+frontend/android/.idea/
+frontend/android/local.properties
+frontend/android/capacitor-cordova-android-plugins/
+frontend/android/app/src/main/assets/public/
+*.apk
+*.aab
+*.keystore

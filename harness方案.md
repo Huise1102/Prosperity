@@ -734,3 +734,65 @@ ssh -CNg -i $env:USERPROFILE\.ssh\autodl_ed25519 -L 18000:127.0.0.1:8000 root@co
 1. 隧道本地端口从 8000 改为 **18000**（8000 归 harness 自己）；
 2. `models.yaml` 的 `api_key: ${DEEPSEEK_API_KEY:-}` 留空即视为未配置，探活直接标红而不发请求；
 3. 前端默认模型：若 `default` 不可用，自动落到第一个 up 的模型，避免一进来就报错。
+
+---
+
+## 17. 形态扩展：桌面版与手机版
+
+同一份前端产物，三种外壳。**差异只有一个变量：连哪个服务器地址。**
+
+| 形态 | 技术 | 后端在哪 | 地址 | 状态 |
+| --- | --- | --- | --- | --- |
+| 浏览器 | Vite 构建产物由 FastAPI 托管 | 同进程 | 同源 `:8000` | ✅ 已跑通 |
+| **桌面版** | Electron 33 壳 | 壳自己拉起 `uvicorn` | `127.0.0.1:8765` | ✅ 已跑通 |
+| **手机版** | Capacitor 7 + Android WebView | 局域网里那台 PC | `http://<内网IP>:8000` | ✅ 出包（debug APK） |
+
+### 17.1 桌面壳只做三件事
+
+```
+Electron 主进程
+ ├─ spawn(.venv/python -m uvicorn ... --port 8765)
+ ├─ 轮询 /api/health 直到 200（最长 45s，失败则显示可读的排障页）
+ └─ BrowserWindow.loadURL("http://127.0.0.1:8765/")   ← 就是浏览器那一份
+```
+
+好处：**不为桌面版维护第二套 UI**，也不会出现"网页能跑、客户端不行"的分裂。代价是后端仍是独立进程（这也是它敢直接操作本地文件、连 Ollama 的原因）。
+
+收尾细节：Windows 上 `uvicorn` 会再起子进程，退出必须 `taskkill /pid <pid> /T /F` 杀整棵树，否则端口 8765 会一直被占。窗口尺寸写入 `%APPDATA%/Prosperity Harness/window-state.json`。
+
+端口分配（三者不许打架）：
+
+| 用途 | 端口 |
+| --- | --- |
+| 浏览器 / 局域网服务 | 8000 |
+| 桌面壳内嵌后端 | 8765 |
+| AutoDL 隧道 | 18000 |
+
+### 17.2 手机端要解决的四个问题
+
+手机连不上 PC 的 `127.0.0.1`，所以手机版**必然**是"连另一台机"的结构：
+
+| 问题 | 解法 |
+| --- | --- |
+| 后端只监听回环 | `scripts/serve-lan.ps1` 绑 `0.0.0.0`，并打印真实内网地址（已排除 VMware/Radmin 虚拟网卡） |
+| 跨域 | 后端 CORS 放行私网段 `10/8`、`192.168/16`、`172.16/12` + `capacitor://localhost` + 任意端口（正则） |
+| 明文 HTTP 被 WebView 拒绝 | `AndroidManifest.xml` 加 `usesCleartextTraffic="true"`；`capacitor.config.ts` 里 `cleartext: true` + `allowMixedContent: true` |
+| 地址不可同源 | 前端加「连接」设置：地址存 `localStorage`，带「测试连接」按钮直接打 `/api/health` |
+
+顺带把小屏体验补上：侧边栏在 <760px 变抽屉（☰ 打开），顶栏隐藏次要信息。
+
+### 17.3 构建链上的三个坑（都实际踩到了）
+
+| 坑 | 现象 | 处置 |
+| --- | --- | --- |
+| Capacitor 9 要求 **Node ≥ 24** | 本机 Node 22 → `[fatal] The Capacitor CLI requires NodeJS >=24.0.0` | 降到 **Capacitor 7**（要求 Node ≥ 20，JDK 21 即可） |
+| 本机只有 **JDK 11** | AGP 8.7 需要 17+ | 下载 OpenJDK 21；Adoptium 官方源被限速到 ~700 B/s，改**华为云镜像** 12 秒下完 192MB |
+| Gradle 官方分发源在国内 **0 KB/s** | wrapper 卡在 SSL 读超时 | `gradle-wrapper.properties` 的 `distributionUrl` 换成 `repo.huaweicloud.com/gradle/...`（12 秒 130MB） |
+
+### 17.4 诚实的限制
+
+1. **桌面版没有内嵌 Python**：它找 `HARNESS_PYTHON` → 项目 `.venv` → PATH。要发给别人，得先用 PyInstaller 把后端打成 exe，再由 electron-builder 打进安装包——这步还没做，目前是"能自己用、不能分发"。
+2. **手机版只能在家里的局域网用**：出门在外连不上。想随时用，得把 harness 部署到有公网地址的机器上（那就进入方案 C 的领地：多用户、鉴权、计量）。
+3. **APK 是 debug 签名**：装自己手机没问题，上应用市场要正式签名 + 隐私政策。
+4. **没做 iOS**：需要 Mac + Xcode。
+5. 手机端目前没有"相机/文件/通知"这类原生能力——`Capacitor` 的价值就在这，加插件即可，但本期没需求。

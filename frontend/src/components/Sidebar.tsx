@@ -6,6 +6,7 @@ interface Props {
   onNew: () => void;
   onOpen: (id: string) => void;
   onDelete: (id: string) => void;
+  className?: string;
 }
 
 function when(ts: number): string {
@@ -17,9 +18,9 @@ function when(ts: number): string {
   return `${d.getMonth() + 1}/${d.getDate()}`;
 }
 
-export function Sidebar({ sessions, currentId, onNew, onOpen, onDelete }: Props) {
+export function Sidebar({ sessions, currentId, onNew, onOpen, onDelete, className }: Props) {
   return (
-    <aside className="sidebar">
+    <aside className={`sidebar${className ? ` ${className}` : ""}`}>
       <div className="brand">
         <span className="brand-mark">P</span>
         <div>

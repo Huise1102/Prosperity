@@ -96,6 +96,45 @@ AUTODL_MODEL_NAME=qwen3-30b-a3b
 cd backend; ..\.venv\Scripts\python.exe -m pytest -q
 ```
 
+## 桌面版（Electron）
+
+```powershell
+cd desktop
+pnpm install                 # 需要环境变量 ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
+pnpm start                   # 起窗口，内部自动拉起后端（127.0.0.1:8765）
+pnpm dist                    # 打包成 Windows 安装包（产物在 desktop/release）
+```
+
+要点：
+- 桌面壳**不重写前端**，它只做三件事：拉起 `uvicorn`、等 `/api/health` 通过、用窗口加载本机地址。退出时用 `taskkill /T /F` 收掉整棵进程树。
+- 后端解释器按顺序找：`HARNESS_PYTHON` 环境变量 → 项目 `.venv` → PATH 里的 `python`。所以**换机器要先建 venv**；要分发给别人装，得先把 Python 用 PyInstaller 打成 exe（还没做，属于"真发布"那一步）。
+- 窗口尺寸会被记住（`%APPDATA%/Prosperity Harness/window-state.json`）。
+
+## 手机版（Android APK / Capacitor）
+
+手机是**薄客户端**：同一份前端打进 WebView，连你电脑上的 harness（旧手机连不上 127.0.0.1，所以必须先开局域网服务）。
+
+```powershell
+# 1) 电脑上：允许局域网访问（会打印内网地址，例如 http://192.168.0.106:8000）
+.\scripts\serve-lan.ps1
+
+# 2) 构建 APK
+cd frontend
+pnpm build
+npx cap sync android
+cd android
+$env:JAVA_HOME="<JDK21 路径>"; $env:ANDROID_HOME="$env:LOCALAPPDATA\Android\Sdk"
+.\gradlew.bat assembleDebug
+# 产物：frontend/android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+安装后打开 App → 右上角「连接」→ 填 `http://<电脑内网IP>:8000` → 测试连接 → 保存。
+
+注意：
+- 明文 HTTP 已在 `AndroidManifest.xml` 开 `usesCleartextTraffic`，`capacitor.config.ts` 里 `cleartext: true` + `allowMixedContent: true`；否则 WebView 会静默拒绝请求。
+- 后端 CORS 已放行私网段（`10/8`、`192.168/16`、`172.16/12`）与 `capacitor://localhost`，无需手改。
+- Windows 防火墙首次会弹窗，选「允许专用网络」；手机与电脑必须在同一个 WiFi（不要用访客网络，通常隔离）。
+
 ## 已知约束（实测）
 
 - vLLM 实例 `--max-num-seqs 2`：同时最多 2 路，第 3 路会排队。
