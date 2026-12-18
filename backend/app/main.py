@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -11,7 +12,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .api import chat, health, models, sessions
+from .api import approvals, asr, changes, chat, fs, health, localsvc, models, modelcfg, ollama, sessions, shell, skills, tunnel
+from .api import tools as tools_api
 from .core.config import REPO_ROOT, load_settings
 from .providers import aclose_all
 from .store.db import init_store
@@ -21,8 +23,22 @@ from .store.db import init_store
 async def lifespan(app: FastAPI):
     settings = load_settings()
     init_store(settings.db_path)
+    # 接入 MCP server 的工具（可失败，不阻塞启动）
+    from .agent import mcp as mcp_mod
+    try:
+        await mcp_mod.register_all()
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger("harness").warning("MCP 接入失败（已忽略）：%s", exc)
     yield
+    from .core.tunnel import get_tunnel
+    from .core.ollama import get_ollama
+    from .core import localsvc
+    from .agent import mcp as _mcp
+    get_tunnel().stop()
+    get_ollama().stop()
+    localsvc.stop_all()
     await aclose_all()
+    await _mcp.aclose_all()
 
 
 app = FastAPI(title="Prosperity Harness", version="0.1.0", lifespan=lifespan)
@@ -58,8 +74,19 @@ app.add_middleware(
 
 app.include_router(health.router, prefix="/api", tags=["health"])
 app.include_router(models.router, prefix="/api", tags=["models"])
+app.include_router(modelcfg.router, prefix="/api", tags=["modelcfg"])
 app.include_router(sessions.router, prefix="/api", tags=["sessions"])
 app.include_router(chat.router, prefix="/api", tags=["chat"])
+app.include_router(tools_api.router, prefix="/api", tags=["tools"])
+app.include_router(skills.router, prefix="/api", tags=["skills"])
+app.include_router(fs.router, prefix="/api", tags=["fs"])
+app.include_router(changes.router, prefix="/api", tags=["changes"])
+app.include_router(approvals.router, prefix="/api", tags=["approvals"])
+app.include_router(tunnel.router, prefix="/api", tags=["tunnel"])
+app.include_router(localsvc.router, prefix="/api", tags=["localsvc"])
+app.include_router(ollama.router, prefix="/api", tags=["ollama"])
+app.include_router(shell.router, prefix="/api", tags=["shell"])
+app.include_router(asr.router, prefix="/api", tags=["asr"])
 
 DIST: Path = REPO_ROOT / "frontend" / "dist"
 
