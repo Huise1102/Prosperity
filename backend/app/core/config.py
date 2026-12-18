@@ -68,12 +68,16 @@ class ModelConfig:
     api_key: str = "EMPTY"
     context_window: int = 8192
     temperature: float = 0.7
-    max_tokens: int = 1024
+    max_tokens: int = 4096
     keep_alive: str = "30m"
     thinking: bool = False
     timeout: float = 120.0
     system_prompt: str | None = None
     extra_body: dict[str, Any] = field(default_factory=dict)
+    tools: bool = False           # 是否把工具清单交给这个模型（不是所有后端都支持）
+    max_steps: int = 100          # ReAct 最多几步（含最后一次不调工具的回答）
+    start_command: str = ""       # 本地服务启动命令（provider 级；设置页可改）
+    start_cwd: str = ""           # 启动命令的工作目录
 
 
 @dataclass(slots=True)
@@ -109,6 +113,30 @@ def _as_int(value: Any, default: int) -> int:
         return default
 
 
+def _effective_raw(config_path: str | Path | None) -> dict[str, Any]:
+    """models.yaml 与用户覆盖层合并后的原始字典。
+
+    只有当使用默认的 models.yaml（未指定 HARNESS_CONFIG / config_path）时，
+    才应用用户覆盖层（data/models.user.yaml）；显式指定了配置文件则直接用它
+    （用于测试/临时环境，避免真实 user 层污染）。
+    """
+    explicit = config_path or os.environ.get("HARNESS_CONFIG")
+    if explicit:
+        path = Path(explicit)
+        return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+    try:
+        from .userconfig import merged_text, USER_CONFIG_PATH
+
+        if USER_CONFIG_PATH.is_file():
+            return yaml.safe_load(merged_text()) or {}
+    except Exception:
+        # userconfig 依赖失败时退回纯模板，不阻塞启动
+        pass
+    path = REPO_ROOT / "models.yaml"
+    return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+
 @lru_cache(maxsize=1)
 def load_settings(config_path: str | Path | None = None) -> Settings:
     load_dotenv(REPO_ROOT / ".env")
@@ -116,7 +144,7 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
     if not path.is_file():
         raise ConfigError(f"找不到配置文件：{path}")
 
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    raw = _effective_raw(config_path)
     providers = raw.get("providers") or []
     if not providers:
         raise ConfigError(f"{path}: providers 为空")
@@ -152,12 +180,16 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
                 api_key=str(api_key),
                 context_window=_as_int(m.get("context_window"), 8192),
                 temperature=_as_float(m.get("temperature"), 0.7),
-                max_tokens=_as_int(m.get("max_tokens"), 1024),
+                max_tokens=_as_int(m.get("max_tokens"), 4096),
                 keep_alive=str(m.get("keep_alive") or p.get("keep_alive") or "30m"),
                 thinking=bool(m.get("thinking", False)),
                 timeout=_as_float(m.get("timeout") or p.get("timeout"), 120.0),
                 system_prompt=m.get("system_prompt"),
                 extra_body=_interp(m.get("extra_body") or {}, f"{mwhere}.extra_body"),
+                tools=bool(m.get("tools", False)),
+                max_steps=max(1, _as_int(m.get("max_steps"), 100)),
+                start_command=str(_interp(p.get("start_command") or "", f"{where}.start_command")),
+                start_cwd=str(_interp(p.get("start_cwd") or "", f"{where}.start_cwd")),
             )
 
     default_id = raw.get("default") or next(iter(models))
@@ -166,3 +198,9 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
 
     db_path = Path(os.environ.get("HARNESS_DB") or REPO_ROOT / "data" / "harness.db")
     return Settings(default_model_id=default_id, models=models, db_path=db_path)
+
+
+def reload_settings() -> Settings:
+    """模型配置被用户增删改后调用：清 lru 缓存，重新解析。"""
+    load_settings.cache_clear()
+    return load_settings()
