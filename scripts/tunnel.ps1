@@ -33,4 +33,14 @@ Write-Host "验证：另开终端执行  curl.exe -s http://127.0.0.1:$LocalPort
 Write-Host "退出：Ctrl+C" -ForegroundColor DarkGray
 
 # -N 只做转发不执行命令，-g 允许远端主机转发，-L 本地端口映射
-ssh -N -g -L "${LocalPort}:127.0.0.1:${RemotePort}" "root@$SshHost" -p $SshPort
+# 隧道半夜断过一次（exit 255，实例还活着），所以这里做自动重连：断了 5 秒后重来，Ctrl+C 退出
+while ($true) {
+  ssh -N -g -L "${LocalPort}:127.0.0.1:${RemotePort}" "root@$SshHost" -p $SshPort `
+    -o ExitOnForwardFailure=yes `
+    -o ServerAliveInterval=20 `
+    -o ServerAliveCountMax=3
+  $code = $LASTEXITCODE
+  if ($code -eq 0) { break }
+  Write-Host "隧道断开（exit $code），5 秒后重连…（Ctrl+C 退出）" -ForegroundColor Yellow
+  Start-Sleep -Seconds 5
+}
