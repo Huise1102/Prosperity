@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="c-far-a" gradientUnits="userSpaceOnUse" x1="-292" y1="0" x2="292" y2="0">
+      <stop offset="0" stop-color="#8A6A38"/>
+      <stop offset="0.22" stop-color="#C08C42"/>
+      <stop offset="0.5" stop-color="#F7E1B0"/>
+      <stop offset="0.78" stop-color="#C08C42"/>
+      <stop offset="1" stop-color="#8A6A38"/>
+    </linearGradient>
+    <linearGradient id="c-far-b" gradientUnits="userSpaceOnUse" x1="-266" y1="0" x2="266" y2="0">
+      <stop offset="0" stop-color="#8A6A38"/>
+      <stop offset="0.22" stop-color="#C08C42"/>
+      <stop offset="0.5" stop-color="#FBE8BE"/>
+      <stop offset="0.78" stop-color="#C08C42"/>
+      <stop offset="1" stop-color="#8A6A38"/>
+    </linearGradient>
+    <linearGradient id="c-far-c" gradientUnits="userSpaceOnUse" x1="-240" y1="0" x2="240" y2="0">
+      <stop offset="0" stop-color="#8A6A38"/>
+      <stop offset="0.22" stop-color="#B9853C"/>
+      <stop offset="0.5" stop-color="#EFD3A0"/>
+      <stop offset="0.78" stop-color="#B9853C"/>
+      <stop offset="1" stop-color="#8A6A38"/>
+    </linearGradient>
+
+    <linearGradient id="c-facet-lit" gradientUnits="userSpaceOnUse" x1="430" y1="270" x2="540" y2="512">
+      <stop offset="0" stop-color="#FFFDF7"/>
+      <stop offset="0.5" stop-color="#F8E3B2"/>
+      <stop offset="1" stop-color="#E3B872"/>
+    </linearGradient>
+    <linearGradient id="c-facet-mid" gradientUnits="userSpaceOnUse" x1="520" y1="250" x2="640" y2="520">
+      <stop offset="0" stop-color="#D8A85E"/>
+      <stop offset="0.55" stop-color="#A87B33"/>
+      <stop offset="1" stop-color="#7A5520"/>
+    </linearGradient>
+    <linearGradient id="c-facet-low" gradientUnits="userSpaceOnUse" x1="420" y1="760" x2="520" y2="512">
+      <stop offset="0" stop-color="#8A6528"/>
+      <stop offset="1" stop-color="#B98A45"/>
+    </linearGradient>
+    <linearGradient id="c-facet-low2" gradientUnits="userSpaceOnUse" x1="600" y1="760" x2="520" y2="512">
+      <stop offset="0" stop-color="#5E4215"/>
+      <stop offset="1" stop-color="#8A6528"/>
+    </linearGradient>
+
+    <linearGradient id="c-ridge" gradientUnits="userSpaceOnUse" x1="512" y1="250" x2="512" y2="512">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.85"/>
+      <stop offset="0.6" stop-color="#FFFFFF" stop-opacity="0.25"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="c-pivot" gradientUnits="userSpaceOnUse" x1="486" y1="486" x2="544" y2="544">
+      <stop offset="0" stop-color="#FFF6E2"/>
+      <stop offset="0.5" stop-color="#E4BE7F"/>
+      <stop offset="1" stop-color="#AD7F37"/>
+    </linearGradient>
+  </defs>
+
+  <g transform="translate(512 512) scale(1.83) translate(-512 -512)">
+    <!-- 远侧整圈：青铜 -->
+    <g fill="none" stroke="#8A6A38" stroke-width="14">
+      <g transform="translate(512 512) rotate(-64)">
+        <ellipse rx="292" ry="92"/>
+      </g>
+      <g transform="translate(512 512)">
+        <ellipse rx="266" ry="84"/>
+      </g>
+      <g transform="translate(512 512) rotate(64)">
+        <ellipse rx="240" ry="76"/>
+      </g>
+    </g>
+
+    <!-- 指针：棱锥状两半，中脊是一条折光带，两侧明暗拉开 -->
+    <clipPath id="c-clip-top">
+      <path d="M512 250L616 512H408Z"/>
+    </clipPath>
+    <clipPath id="c-clip-low">
+      <path d="M512 774L408 512H616Z"/>
+    </clipPath>
+
+    <g transform="rotate(45 512 512)">
+      <path d="M512 250L512 512H408Z" fill="url(#c-facet-lit)"/>
+      <path d="M512 250L616 512H512Z" fill="url(#c-facet-mid)"/>
+      <path d="M512 774L408 512H512Z" fill="url(#c-facet-low)"/>
+      <path d="M512 774L616 512H512Z" fill="url(#c-facet-low2)"/>
+
+      <g clip-path="url(#c-clip-top)">
+        <path d="M512 300V520" stroke="url(#c-ridge)" stroke-width="6"/>
+        <path d="M515 300V520" stroke="#3F2A0B" stroke-opacity="0.26" stroke-width="4"/>
+        <path d="M512 300L424 500" stroke="#FFFDF7" stroke-opacity="0.4" stroke-width="4" stroke-linecap="round"/>
+      </g>
+      <g clip-path="url(#c-clip-low)">
+        <path d="M512 512V774" stroke="#2F1F08" stroke-opacity="0.22" stroke-width="5"/>
+        <path d="M512 520L616 512" stroke="#F1D6A2" stroke-opacity="0.18" stroke-width="4"/>
+      </g>
+    </g>
+
+    <!-- 轴帽：先落一层接触阴影，再压帽体，最后补一圈倒角高光，才不像贴上去的 -->
+    <ellipse cx="517" cy="521" rx="35" ry="33" fill="#000000" fill-opacity="0.32"/>
+    <circle cx="512" cy="512" r="34" fill="url(#c-pivot)"/>
+    <path
+      d="M489 534A29 29 0 0 0 535 534"
+      fill="none"
+      stroke="#6B4A18"
+      stroke-opacity="0.35"
+      stroke-width="6"
+    />
+    <circle cx="512" cy="512" r="34" fill="none" stroke="#7A5520" stroke-opacity="0.55" stroke-width="3"/>
+    <path
+      d="M487 497A30 30 0 0 1 532 490"
+      fill="none"
+      stroke="#FFFFFF"
+      stroke-opacity="0.6"
+      stroke-width="3"
+      stroke-linecap="round"
+    />
+
+    <!-- 近侧：受光的金色弧，两端收到青铜色 -->
+    <g fill="none" stroke-width="16" stroke-linecap="butt">
+      <g transform="translate(512 512) rotate(-64)">
+        <path d="M292 0A292 92 0 0 1 -292 0" stroke="url(#c-far-a)"/>
+      </g>
+      <g transform="translate(512 512)">
+        <path d="M266 0A266 84 0 0 1 -266 0" stroke="url(#c-far-b)"/>
+      </g>
+      <g transform="translate(512 512) rotate(64)">
+        <path d="M240 0A240 76 0 0 1 -240 0" stroke="url(#c-far-c)"/>
+      </g>
+    </g>
+  </g>
+</svg>
