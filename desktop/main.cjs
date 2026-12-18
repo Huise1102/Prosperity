@@ -2,7 +2,7 @@
 // 职责：拉起 Python 后端（uvicorn）→ 等探活通过 → 用窗口加载本机地址 → 退出时收掉子进程
 // 后端不在窗口里跑，仍然是"一个 HTTP 服务 + 一个 WebView"，这样桌面版和浏览器版行为完全一致。
 
-const { app, BrowserWindow, Menu, shell, dialog } = require("electron");
+const { app, BrowserWindow, Menu, shell, dialog, ipcMain, screen } = require("electron");
 const { spawn, execFile } = require("node:child_process");
 const path = require("node:path");
 const fs = require("node:fs");
@@ -18,6 +18,45 @@ const ICON = path.join(__dirname, "build", "icon-256.png");
 let backend = null;
 let win = null;
 let quitting = false;
+
+// ── 无边框窗口的自绘按钮 ──────────────────────────────────────
+ipcMain.on("win:minimize", (event) => {
+  BrowserWindow.fromWebContents(event.sender)?.minimize();
+});
+ipcMain.on("win:toggle-maximize", (event) => {
+  const target = BrowserWindow.fromWebContents(event.sender);
+  if (!target) return;
+  if (target.isMaximized()) target.unmaximize();
+  else target.maximize();
+});
+ipcMain.on("win:close", (event) => {
+  BrowserWindow.fromWebContents(event.sender)?.close();
+});
+
+// 自绘菜单栏用：编辑类走 webContents 的原生编辑命令
+ipcMain.on("app:edit", (event, action) => {
+  const wc = event.sender;
+  const allowed = ["undo", "redo", "cut", "copy", "paste", "selectAll"];
+  if (!allowed.includes(action) || typeof wc[action] !== "function") return;
+  wc[action]();
+});
+
+ipcMain.on("app:window", (event, action) => {
+  const target = BrowserWindow.fromWebContents(event.sender);
+  if (!target) return;
+  if (action === "minimize") target.minimize();
+  else if (action === "maximize") {
+    if (target.isMaximized()) target.unmaximize();
+    else target.maximize();
+  } else if (action === "fullscreen") target.setFullScreen(!target.isFullScreen());
+  else if (action === "devtools") target.webContents.toggleDevTools();
+  else if (action === "close") target.close();
+});
+
+ipcMain.on("app:open-doc", async (_event, which) => {
+  const file = which === "plan" ? "harness方案.md" : "README.md";
+  await shell.openPath(path.join(ROOT, file));
+});
 
 // ── 找 Python：优先项目 venv，其次环境变量，最后 PATH ──────────────
 function resolvePython() {
@@ -112,14 +151,6 @@ function stateFile() {
   return path.join(app.getPath("userData"), "window-state.json");
 }
 
-function loadState() {
-  try {
-    return JSON.parse(fs.readFileSync(stateFile(), "utf8"));
-  } catch {
-    return { width: 1240, height: 840 };
-  }
-}
-
 function saveState() {
   if (!win) return;
   try {
@@ -128,6 +159,16 @@ function saveState() {
   } catch {
     /* 忽略 */
   }
+}
+
+// 取主显示器「去掉任务栏/菜单栏后的可用工作区」边界（整数，避免亚像素细缝）
+// Windows 在 scaleFactor 1.5 等非整数缩放下，无边框窗口的宽高会按 2px 对齐：
+// 奇数尺寸会被向上取整到下一个偶数。这里把宽高向上取整到偶数，让窗口略大于
+// 工作区、溢出部分被显示器边界/任务栏裁掉，从而视觉上精确铺满、不留桌面细缝。
+function workAreaBounds() {
+  const wa = screen.getPrimaryDisplay().workArea;
+  const even = (n) => (n % 2 === 0 ? n : n + 1);
+  return { x: wa.x, y: wa.y, width: even(wa.width), height: even(wa.height) };
 }
 
 function buildMenu() {
@@ -186,27 +227,56 @@ async function captureSmoke() {
 }
 
 async function createWindow() {
-  const state = loadState();
+  // 启动即铺满主显示器工作区（去掉任务栏/菜单栏），不留桌面背景细缝
+  const wa = workAreaBounds();
   win = new BrowserWindow({
-    width: state.width || 1240,
-    height: state.height || 840,
-    x: state.x,
-    y: state.y,
+    x: wa.x,
+    y: wa.y,
+    width: wa.width,
+    height: wa.height,
     minWidth: 880,
     minHeight: 600,
     backgroundColor: "#0b0d12",
     title: "Prosperity Harness",
     icon: fs.existsSync(ICON) ? ICON : undefined,
     show: false,
-    autoHideMenuBar: false,
+    // 去掉系统标题栏与菜单栏：标题、菜单、最小化/关闭都由前端顶栏自己画
+    frame: false,
+    autoHideMenuBar: true,
     webPreferences: {
+      preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
       spellcheck: false,
     },
   });
 
+  win.setMenuBarVisibility(false);
+
+  // 无边框窗口没有菜单栏，快捷键不能只靠 Menu 的 accelerator，这里兜一层
+  win.webContents.on("before-input-event", (event, input) => {
+    if (input.type !== "keyDown") return;
+    const key = (input.key || "").toLowerCase();
+    const mod = input.control || input.meta;
+    if (input.key === "F12" || (mod && input.shift && key === "i")) {
+      win.webContents.toggleDevTools();
+      event.preventDefault();
+    } else if (mod && !input.shift && key === "r") {
+      win.webContents.reload();
+      event.preventDefault();
+    } else if (input.key === "F11") {
+      win.setFullScreen(!win.isFullScreen());
+      event.preventDefault();
+    }
+  });
+
+  // 无边框窗口在 Windows 上做「铺满」需要精确对齐整数 DIP，且要避开亚像素取整
+  // 用 setBounds 对齐一次（workAreaBounds 已向上取整到偶数，规避 2px 对齐误差）
+  win.setBounds(wa);
+
+  // 显示前再对齐一次，确保四边都贴住工作区边缘、无细缝
   win.once("ready-to-show", () => {
+    win.setBounds(wa);
     if (!SMOKE) win.show();
     else win.showInactive();
   });
@@ -219,7 +289,17 @@ async function createWindow() {
 
   const ok = await waitForBackend();
   if (!ok) {
+    // 无边框窗口里没有系统标题栏，出错页连关都关不掉；换成带边框的独立窗口
     const detail = resolvePython();
+    win.destroy();
+    win = new BrowserWindow({
+      width: 760,
+      height: 460,
+      title: "Prosperity Harness · 后端没起来",
+      icon: fs.existsSync(ICON) ? ICON : undefined,
+      backgroundColor: "#0b0d12",
+      webPreferences: { contextIsolation: true, nodeIntegration: false },
+    });
     await win.loadURL(
       `data:text/html;charset=utf-8,${encodeURIComponent(
         `<body style="font-family:system-ui;background:#0b0d12;color:#e6e9f0;padding:40px;line-height:1.8">
