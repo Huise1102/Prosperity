@@ -1,4 +1,4 @@
-# Harness 方案：本地 Ollama + AutoDL vLLM + 云端 API 三栈可切换的 Agent Harness（v1）
+# *Harness 方案：本地 Ollama + AutoDL vLLM + 云端 API 三栈可切换的 Agent Harness（v1）*
 
 > **一句话定位**：一个仓库交付的前后端 harness —— 同一套 Provider 抽象，同时驱动「本机 Ollama」「AutoDL 上 vLLM 部署的 Qwen3」「云端商业 API」，浏览器里选模型就能流式对话；架构预留 Agent 循环、工具调用与会话持久化，后续能长成 WorkBuddy / DeepSeek Harness 那样的形态。
 >
@@ -719,6 +719,21 @@ ssh -CNg -i $env:USERPROFILE\.ssh\autodl_ed25519 -L 18000:127.0.0.1:8000 root@co
 | 会话/运行记录（SQLite） | `backend/app/store/db.py` | ✅ |
 | 模型探活（自动读 `max_model_len`） | `backend/app/api/models.py` | ✅ |
 | 前端单页（流式/Markdown/思考折叠/停止/会话） | `frontend/src/**` | ✅ |
+| 工具注册表（now/calc/list_dir/read_file） | `backend/app/agent/tools.py` | ✅ M3 |
+| ReAct 多步循环（usage 累加、End 单发、tool_limit） | `backend/app/agent/loop.py` | ✅ M3 |
+| 工具卡片（参数/结果可折叠） | `frontend/src/components/MessageList.tsx` | ✅ M3 |
+| 端到端 SSE 回归（假 OpenAI 后端跑完整工具往返） | `backend/tests/test_chat_sse.py` | ✅ M3 |
+| 工作区文件接口（树 / 文本 / 原图 / 搜名） | `backend/app/api/fs.py`、`core/workspace.py` | ✅ M3.9 |
+| 前端文件树 + 预览面板 + 引用进对话 | `frontend/src/components/FileTree.tsx`、`Preview.tsx` | ✅ M3.9 |
+| @ 引用注入（system 注入，不落库） | `backend/app/agent/mentions.py` | ✅ M3.9 |
+| 写工具 write_file / edit_file（权限两道关） | `backend/app/agent/tools.py` | ✅ M4.0 |
+| 改动快照 + unified diff + `changes` 表 | `backend/app/agent/changes.py`、`api/changes.py` | ✅ M4.0 |
+| 改动面板：卡片「+N −M」→ 右侧 diff → 打开文件 | `frontend/src/components/Changes.tsx` | ✅ M4.0 |
+| 撤销：冲突检测 + 回滚记录（可再撤） | `api/changes.py`（`POST /changes/{id}/revert`） | ✅ M4.1 |
+| 审批：写盘前确认、5 分钟超时即拒绝 | `agent/approvals.py`、`api/approvals.py` | ✅ M4.1 |
+| 审批条：diff 预览 + 允许/拒绝 | `frontend/src/components/ApprovalBar.tsx` | ✅ M4.1 |
+| 设置页（通用/模型/插件）+ 深色与浅色双主题 | `frontend/src/components/Settings.tsx`、`settings.ts`、`styles.css` | ✅ M3.5 |
+| 工具清单只读端点 | `backend/app/api/tools.py` | ✅ M3.5 |
 | 隧道 / 冒烟脚本 | `scripts/tunnel.ps1`、`scripts/smoke.ps1` | ✅ |
 
 **实测结果**（本机 → 隧道 → AutoDL 30B，真实浏览器点击）：
@@ -727,13 +742,17 @@ ssh -CNg -i $env:USERPROFILE\.ssh\autodl_ed25519 -L 18000:127.0.0.1:8000 root@co
 - `/api/chat` SSE：`start → text×N → usage → end`，逐块到达；
 - 浏览器实测一次问答：首字 215 ms、入 29 / 出 50 token、总 0.47 s，正文与 Markdown 正常渲染；
 - 错误路径：选不可用的本地模型 → 收到 `upstream_unreachable` + 中文 hint，页面显示错误横幅而不是白屏；
-- `pytest`：10 passed。
+- `pytest`：28 passed（新增 M3 的 11 条：工具边界 10 + 循环 6 + 端到端 SSE 1，覆盖跨片参数拼接与二次请求回填）。
 
 **与本节前面描述的差异**（写代码时才确定的）：
 
 1. 隧道本地端口从 8000 改为 **18000**（8000 归 harness 自己）；
 2. `models.yaml` 的 `api_key: ${DEEPSEEK_API_KEY:-}` 留空即视为未配置，探活直接标红而不发请求；
-3. 前端默认模型：若 `default` 不可用，自动落到第一个 up 的模型，避免一进来就报错。
+3. 前端默认模型：若 `default` 不可用，自动落到第一个 up 的模型，避免一进来就报错；
+4. **工具默认关闭**（`models.yaml` 里按模型写 `tools: true`）：R1 系没有工具模板，vLLM 未开
+   `--enable-auto-tool-choice` 时会把调用写成正文；默认关掉比开了之后答非所问更容易排查。
+   `max_steps` 默认 4，用尽时 `end.reason = tool_limit`；
+5. 最后一步即使到达 `max_steps` 也会把工具执行完再结束，避免前端留下"只有调用、没有结果"的卡片。
 
 ---
 
