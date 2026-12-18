@@ -23,8 +23,9 @@
     },
     "files": [
       "main.cjs",
+      "preload.cjs",
       "package.json",
-      "build/icon.ico",
+      "build/icon-c2.ico",
       "build/icon-256.png"
     ],
     "extraResources": [
@@ -38,7 +39,7 @@
       }
     ],
     "win": {
-      "icon": "build/icon.ico",
+      "icon": "build/icon-c2.ico",
       "target": [
         "nsis"
       ]
