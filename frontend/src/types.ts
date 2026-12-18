@@ -1,5 +1,7 @@
 export type ModelStatus = "up" | "down";
 
+export type SessionFilter = "all" | "today" | "week";
+
 export interface ModelInfo {
   id: string;
   label: string;
@@ -13,6 +15,7 @@ export interface ModelInfo {
   context_window_configured: number;
   context_window_source: "probe" | "config";
   thinking: boolean;
+  tools?: boolean;
   detail: string;
   available_models: string[];
 }
@@ -26,23 +29,157 @@ export interface Session {
   n?: number;
 }
 
+export interface ToolRun {
+  id: string;
+  name: string;
+  args: string;
+  ok?: boolean;
+  result?: string;
+}
+
+/** 桌面壳通过 preload 暴露的动作；浏览器里为 undefined */
+export interface DesktopBridge {
+  isElectron: boolean;
+  minimize: () => void;
+  toggleMaximize: () => void;
+  close: () => void;
+  edit: (action: "undo" | "redo" | "cut" | "copy" | "paste" | "selectAll") => void;
+  windowAction: (action: "minimize" | "maximize" | "fullscreen" | "devtools" | "close") => void;
+  openDoc: (which: "readme" | "plan") => void;
+}
+
+declare global {
+  interface Window {
+    desktop?: DesktopBridge;
+  }
+}
+
 export interface Message {
   id: string;
   role: "user" | "assistant" | "system" | "tool";
   content: string;
   reasoning?: string;
+  tools?: ToolRun[];
   usage?: { prompt_tokens: number; completion_tokens: number; ttft_ms: number };
   elapsed_ms?: number;
   finish?: string;
   error?: string;
+  /** 这一轮里模型改过的文件（跟 tool_call id 对应） */
+  changes?: ChangeInfo[];
 }
 
 export type HarnessEvent =
   | { type: "start"; run_id: string; model_id: string; model: string }
   | { type: "text"; text: string }
+  | { type: "text_reset"; reason: string }
   | { type: "reasoning"; text: string }
   | { type: "tool_call"; id: string; name: string; args: string }
   | { type: "tool_result"; id: string; ok: boolean; content: string }
+  | {
+      type: "change";
+      id: string;
+      call_id: string;
+      path: string;
+      tool: string;
+      added: number;
+      removed: number;
+      created: boolean;
+    }
   | { type: "usage"; prompt_tokens: number; completion_tokens: number; ttft_ms: number }
+  | {
+      type: "approval";
+      id: string;
+      call_id: string;
+      tool: string;
+      path: string;
+      summary: string;
+      added: number;
+      removed: number;
+      created: boolean;
+      diff: string;
+    }
   | { type: "end"; reason: string; elapsed_ms: number }
   | { type: "error"; code: string; message: string; detail?: string; hint?: string };
+
+/** 工作区（文件管理的根） */
+export interface WorkspaceInfo {
+  root: string;
+  name: string;
+  exists: boolean;
+  deny_dirs: string[];
+  max_text_bytes: number;
+}
+
+export interface FsEntry {
+  name: string;
+  path: string;
+  kind: "dir" | "file";
+  size: number;
+  mtime: number;
+}
+
+export interface FsTree {
+  path: string;
+  entries: FsEntry[];
+  truncated: boolean;
+  total: number;
+}
+
+export type FsFileKind = "text" | "image" | "binary" | "too_big";
+
+export interface FsFile {
+  path: string;
+  name: string;
+  size: number;
+  mtime: number;
+  kind: FsFileKind;
+  language: string;
+  content?: string;
+  truncated?: boolean;
+  lines?: number;
+}
+
+/** 一次写盘的摘要（SSE 的 change 事件 / /api/changes 的列表项） */
+export interface ChangeInfo {
+  id: string;
+  path: string;
+  tool: string;
+  added: number;
+  removed: number;
+  created: boolean;
+  created_at?: number;
+  call_id?: string;
+  run_id?: string;
+  session_id?: string;
+}
+
+export interface ChangeDetail extends ChangeInfo {
+  diff: string;
+  before_bytes: number;
+  after_bytes: number;
+  truncated: boolean;
+}
+
+/** 挂起中的写盘确认（SSE 的 approval 事件） */
+export interface ApprovalInfo {
+  id: string;
+  call_id: string;
+  tool: string;
+  path: string;
+  summary: string;
+  added: number;
+  removed: number;
+  created: boolean;
+  diff: string;
+}
+
+/** 按文件聚合后的改动（同一文件多次改动压成一条，展开看时间线） */
+export interface ChangeGroup {
+  path: string;
+  count: number;
+  added: number;
+  removed: number;
+  created: boolean;
+  last_at: number;
+  changes: ChangeInfo[];
+}
