@@ -14,18 +14,21 @@
 | 本地走 Ollama **原生** `/api/chat` | `/v1` 兼容层传不进 `num_ctx`，长对话会静默丢历史 |
 | SSE 用 `fetch` + `ReadableStream` 手解析 | `EventSource` 只支持 GET，带不了请求体；40 行解析器换零依赖 |
 | 前端产物由 FastAPI 托管 | 交付时只起一个进程，`pnpm build` 一次即可 |
+| 工具默认**关闭**、按模型条目开 | R1 系没有工具模板；vLLM 没开 `--tool-call-parser` 时会把调用写成正文，宁可显式开启 |
 | 思考内容有 `ThinkSplitter` | 本项目的 vLLM 没开 `--reasoning-parser`，Qwen3 的 `<think>` 会混进正文 |
 
 ## 目录
 
 ```
 backend/            FastAPI + 事件流 + SQLite
-  app/core/         配置、事件模型、类型、错误
+  app/core/         配置、事件模型、类型、错误、工作区（workspace.py）
   app/providers/    ollama_native / openai_compat / think_split
-  app/agent/        上下文预算、循环（M3 换 ReAct）
-  app/api/          health / models / sessions / chat(SSE)
+  app/agent/        上下文预算、工具注册表（tools.py）、ReAct 循环（loop.py）、@ 引用（mentions.py）
+  app/api/          health / models / sessions / chat(SSE) / tools / fs(文件管理)
 frontend/           Vite + React + TS（无第三方 UI 库）
-models.yaml         模型清单（加后端 = 加 YAML）
+  src/components/   会话、输入框、消息、设置、文件树（FileTree）、预览（Preview）、顶栏菜单
+models.yaml         模型清单（默认模板，加后端 = 加 YAML）
+data/models.user.yaml  用户在设置页图形化增删改后的覆盖层（自动生成，被 gitignore；删掉即回到模板默认）
 scripts/            隧道、冒烟测试
 harness方案.md      设计与里程碑
 ```
@@ -81,6 +84,12 @@ ollama pull deepseek-r1:7b         # 约 4.7G；8G 显存建议就用这个
 curl.exe -s http://127.0.0.1:18000/v1/models
 ```
 
+> 这台实例已配好免密（公钥在 `~/.ssh/id_ed25519.pub`，已写进实例的 `authorized_keys`），`tunnel.ps1` 不再问密码。实例关机重开后 IP/端口会变，记得同步改 `.env` 里的 `AUTODL_SSH_HOST/PORT`。
+>
+> 隧道会自己重连：ssh 断开（实测过半夜 `exit 255`）后 5 秒重试一次，Ctrl+C 才真正退出。
+>
+> 工具调用在这台 vLLM 上**实测可用**：问「现在几点」会真的走 `now` 工具，`tool_call → tool_result → 正文` 全链路正常。
+
 `.env` 里：
 
 ```
@@ -88,6 +97,137 @@ AUTODL_BASE_URL=http://127.0.0.1:18000/v1
 AUTODL_API_KEY=EMPTY
 AUTODL_MODEL_NAME=qwen3-30b-a3b
 ```
+
+## 工具调用（M3 ReAct）
+
+`backend/app/agent/tools.py` 里注册了六个工具：读侧 `now`（当前时间）、`calc`（纯算术表达式）、`list_dir`、`read_file`；写侧 `write_file`（整份覆盖/新建）、`edit_file`（str_replace，old 必须唯一命中）。路径全部锁在工作区内，拒绝 `.env` / `.git` / `.venv` / `node_modules`。加工具就是加一个 `@tool` 装饰的 async 函数，`loop.py` 不认识任何具体工具。
+
+机制：
+
+```
+模型返回 tool_calls → 逐个执行（12s 超时、4000 字截断、异常翻成文本）
+  → SSE 推 tool_call / tool_result 事件（前端渲染成卡片）
+  → 结果作为 role=tool 消息回填，连同上一轮 assistant(tool_calls) 一起重发
+  → 最多 max_steps 轮（默认 4），用尽时 end.reason=tool_limit
+```
+
+开关在 `models.yaml` 的**模型条目**上，默认关闭：
+
+```yaml
+      - id: cloud/qwen3-30b-a3b
+        tools: true         # 只有开启的模型才会收到工具清单
+        max_steps: 4
+```
+
+为什么默认关：`deepseek-r1` 系（含本地 R1 蒸馏）没有工具模板；vLLM 启动时若没加
+`--enable-auto-tool-choice --tool-call-parser hermes`，模型会把调用写成正文而不是 `tool_calls`。
+这两类情况开着只会让回答变差，不如显式打开。
+
+写工具受**权限**约束，两道关：
+
+1. 只读时 `schemas()` 里根本不出现 `write_file` / `edit_file`（模型看不到就不会调）；
+2. 万一对旧 schema 硬发调用，`call()` 里再拦一次，回一句「当前权限是只读」。
+
+权限来自设置页（只读 / 工作区内修改 / 完全访问），随 `/api/chat` 的 `permission` 字段带上来。
+这是**本地自用工具**的取舍：校验放在后端执行点，但档位由前端声明——别把它当多租户的鉴权。
+
+已知边界：工具调用本身仍不落库（刷新后卡片消失，文字还在）；没有 shell 工具；没有「执行前弹窗确认」——
+审批留给下一步，现在靠权限档位 + 绝对路径黑名单兜底。
+
+## 工作区与文件管理
+
+harness 不是聊天框：模型得能看见你的仓库，你也得能看见它在改什么。这一层做的是**读**
+
+- 左侧栏「文件」标签 = 工作区树（懒加载，展开才请求下一层），顶部输入框按文件名搜；
+- 点任意文件 → 右侧预览：Markdown 有「预览 / 源码」切换，代码带行号，图片直接显示；
+- **预览宽度可拖**：抓住右栏左边缘往左拉（默认 480px，最窄 300，最宽窗口的 72%），
+  `←/→` 也能调，双击分隔条回默认；宽度存 `localStorage["harness.panelWidth"]`，重开窗口还在；
+  窗口变窄时宽度会被自动收回可用范围，≤900px 时右栏变成整屏浮层（此时不显示分隔条）；
+- 预览右上「引用」→ 把 `@相对路径` 插进输入框，发送时后端会把文件内容注入上下文。
+
+接口（都在 `/api` 下，只读）：
+
+| 端点 | 用途 |
+|---|---|
+| `GET /fs/info` | 工作区根、名字、黑名单 |
+| `GET /fs/tree?path=&show_hidden=` | 列一层目录（目录在前，隐藏点文件默认不显示） |
+| `GET /fs/file?path=` | 读文本（上限 256KB，二进制只回 kind） |
+| `GET /fs/raw?path=` | 原样流出图片 / PDF，给 `<img>` 用 |
+| `GET /fs/search?q=` | 按文件名模糊搜（深度 6 层，最多 80 条） |
+
+几个刻意的约束：
+
+- **工作区默认是仓库根**，`HARNESS_WORKSPACE=D://some//repo` 可以指到别处；
+- **一套黑名单两处用**：`core/workspace.py` 同时给 HTTP 接口和 `read_file`/`list_dir` 工具用，
+  所以界面上看不到 `.venv`、模型也读不到 `.env`，不会出现「界面能看、模型不能看」的不一致；
+- **@ 引用只影响当次请求**：注入的是 system 消息，不写进会话历史，刷新后不会越滚越大；
+  单文件 20KB、合计 60KB、最多 5 个，超了截断并在页头 `X-Context-Files` 里说明注入了哪些。
+
+## 改动可见
+
+模型改文件不能是黑箱。每次 `write_file` / `edit_file` 成功，会做三件事：
+
+1. **写盘前快照**：`before` 取自旧文件、`after` 是新内容，一起落 `changes` 表（单侧最多 60KB，超了截断）；
+2. **算行级 diff**：`difflib.unified_diff`，顺便数出 `+N −M`；
+3. **推一条 `change` 事件**：带 `call_id`，所以能挂回对话里那张工具卡片。
+
+界面上：
+
+- 工具卡片底下多一行 `note.md  新建 +3 −0  看 diff`；
+- 点它 → 右侧面板切到「改动」，列出本会话所有改动（`+N −M`、时间、工具名），展开看红绿 diff；
+- diff 里还能「打开文件」，跳到文件视图核对最终内容。
+
+接口：
+
+| 端点 | 用途 |
+|---|---|
+| `GET /changes?session_id=&limit=` | 改动列表（只回摘要，不带正文） |
+| `GET /changes/{id}` | 单条改动的完整 diff 与前后字节数 |
+
+为什么存 before/after 而不是存 diff 文本：diff 随时能重算（换上下文行数、换算法都行），
+而且将来做「撤销这次改动」时，`before` 就是现成的回滚内容。
+
+## 审批（写盘前确认）
+
+「工作区内修改」档下，模型每次要写文件，流程会停下来等你：
+
+```
+工具执行到写盘前 → 发 approval 事件（带 diff 预览）
+  → 前端在输入框上方弹一条：模型想新建 appr.md  +1 −0   [看 diff] [允许] [拒绝]
+  → POST /api/approvals/{id} {allow:true|false}
+  → 允许：落盘并推 change 事件；拒绝：工具返回 ok=false，模型收到「用户没有批准」
+```
+
+工程上的三个点：
+
+- **旁路事件**：审批是在工具执行中发出的，而循环正卡在 `await tools.call` 上。所以 `run_turn` 收
+  一个 `emit` 回调，直接把事件塞进 SSE 队列，不必等循环下一拍；
+- **超时即拒绝**：5 分钟内没人点，按拒绝处理——你离开电脑时它不会替你把文件改了；断连/取消同理
+  （`finally` 里 `cancel_run` 把挂起的审批全部收掉）；
+- **完全访问不打扰**：档位是 `full` 时闸门直接放行，只留改动记录。
+
+## 撤销
+
+改动面板里每条记录都有「撤销」（点两次确认）。规则很保守：
+
+- 磁盘上的内容**必须仍是这次改动写下的样子**，否则 409 拒绝——因为可能是下一轮对话又改过，
+  盲目回滚会把别人的改动一起冲掉；
+- 撤销「新建」= 删掉文件；撤销「修改」= 写回 `before`；
+- 撤销本身也记一条改动（`tool=revert`），所以能再撤回来。
+
+`POST /api/changes/{id}/revert`，返回 `{action: "deleted"|"wrote"}`。
+
+## 设置页
+
+入口在侧边栏左下角（原来的 `v0.1 本地·AutoDL·API` 那一行），三栏：**通用设置 / 模型 / 插件**。
+
+| 分组 | 内容 | 是否真生效 |
+| --- | --- | --- |
+| 通用 | 权限、语言、外观、字号、发送方式、显示思考过程 | 外观（深/浅/跟随系统）、字号、发送方式、思考显示**立即生效**并写进 `localStorage`；权限与语言目前只记录偏好（内置工具全是只读，English 未做） |
+| 模型 | **云端 API / 本地模型 / 服务器模型** 三张接入方式卡片，点进各自子页面可图形化增删改接入点（provider）与模型：填 base_url / api_key / 供应商、测试连接、设默认、自由切换三条线路 | **这是唯一的切模型入口**：顶部只留一个只读胶囊（显示当前模型 + 后端），点它直接跳到这一栏；选择会写进 `localStorage`，下次打开还是它。设备连接地址（手机连 PC）也在这组 |
+| 插件 | 内置工具（读 `/api/tools`，来自后端注册表）+ 三个未接入的扩展位 | 只读 |
+
+主题是变量驱动的：`:root` 是深色，`:root[data-theme="light"]` 只覆盖变量，组件样式一律走 `var()`；字号只改 `--bubble-fs`，不动界面密度。偏好存在 `harness.prefs`，首帧前由 `initPrefs()` 落到 `<html data-theme data-fs>`，不会闪白。
 
 ## 冒烟测试
 
@@ -110,6 +250,30 @@ pnpm dist                    # 打包成 Windows 安装包（产物在 desktop/r
 - 后端解释器按顺序找：`HARNESS_PYTHON` 环境变量 → 项目 `.venv` → PATH 里的 `python`。所以**换机器要先建 venv**；要分发给别人装，得先把 Python 用 PyInstaller 打成 exe（还没做，属于"真发布"那一步）。
 - 窗口尺寸会被记住（`%APPDATA%/Prosperity Harness/window-state.json`）。
 
+### 无边框窗口（自绘标题栏）
+
+窗口用 `frame: false`，系统标题栏和菜单栏都不要了。顶栏从左到右是：
+
+```
+[侧边栏] [搜索] [筛选] │ 编辑(E)  窗口(W)  帮助(H)  关于(A)   ……   [模型胶囊] [清空] [─ ▢ ✕]
+```
+
+- `desktop/preload.cjs` 用 `contextBridge` 暴露窗口动作和菜单动作（编辑/窗口/打开文档），没开 `nodeIntegration`；
+- 前端顶栏 `-webkit-app-region: drag` 当拖动区，里面的按钮 / 菜单 / 输入框都标 `no-drag`，双击空白处最大化；
+- 右上角三个窗口按钮由 React 画，只在 `window.desktop` 存在时渲染——**浏览器里打开就是普通网页**；
+- 菜单是真的可用，不是装饰：编辑走 `webContents` 的原生 undo/redo/cut/copy/paste/selectAll；窗口能最小化/最大化/全屏/开发者工具；帮助直接打开 `README.md` / `harness方案.md`；关于弹版本面板。浏览器里只保留「编辑」和「关于」；
+- 快捷键不依赖菜单栏：`main.cjs` 里用 `before-input-event` 接住 `Ctrl+R`、`Ctrl+Shift+I`/`F12`、`F11`；
+- 后端起不来时改成弹一个**带边框**的小窗口，否则无边框的报错页连关都关不掉。
+
+macOS 上同理但还多一步（红绿灯按钮位置），本项目只针对 Windows 验证过。
+
+### 侧边栏收起 / 搜索 / 筛选
+
+- 顶栏最左那个「面板」图标是唯一的开关：桌面整条滑出视野（`margin-left: -252px`），手机上切换抽屉。状态存 `localStorage["harness.sidebar"]`。
+- 放大镜打开顶栏搜索框，输入即时过滤左侧会话标题，Esc 或再点一次清空并收起。
+- 漏斗是会话时间筛选：全部 / 今天 / 近 7 天，生效时图标变蓝。
+- 三条都在前端做，会话量大了再谈后端分页。
+
 ### 图标与快捷方式
 
 ```powershell
@@ -117,11 +281,11 @@ pnpm dist                    # 打包成 Windows 安装包（产物在 desktop/r
 .\scripts\create-shortcut.ps1 -Remove  # 删掉
 ```
 
-- 图标文件：`desktop/build/icon.ico`（内含 **16/24/32/40/48/64/96/128/256** 九个尺寸，Explorer、任务栏、Alt-Tab 各取所需）、`icon-256.png`（窗口图标）。
+- 图标文件：`desktop/build/icon-c2.ico`（7 帧：16/24/32/48/64/128 用 32bpp DIB，256 用 PNG；图形在画布内**撑满 98%**，所以和别的桌面图标摆一起不会显小）、`icon-256.png`（窗口图标）、`frontend/public/favicon.png`。源文件在 `design/icons/`——透明底、黄铜色罗盘指针，外面三道交错的环，指针从环中间穿过；改图标跑 `design/icons/make-ico.py` 就一次性重出所有尺寸。
 - 双击快捷方式**不会弹黑框**：快捷方式直接指向 `electron.exe` 并把 `desktop/` 作为参数传进去。实测点开 → 窗口标题 `Prosperity Harness`、后端自动起在 8765、关掉后进程与端口都干净。
 - 窗口图标和任务栏图标走 `app.setAppUserModelId("com.prosperity.harness")`，不会显示成 Electron 默认图标。
 - 注意：快捷方式里写的是 `node_modules\electron\dist\electron.exe` 的绝对路径，**升级 Electron 或换目录后要重新跑一次脚本**。
-- `pnpm dist` 打 NSIS 安装包时会自动创建同名桌面/开始菜单快捷方式（`createDesktopShortcut: true`），图标同样来自 `desktop/build/icon.ico`。
+- `pnpm dist` 打 NSIS 安装包时会自动创建同名桌面/开始菜单快捷方式（`createDesktopShortcut: true`），图标同样来自 `desktop/build/icon-c2.ico`。
 
 ## 手机版（Android APK / Capacitor）
 
@@ -168,7 +332,12 @@ $env:JAVA_HOME="<JDK21 路径>"; $env:ANDROID_HOME="$env:LOCALAPPDATA\Android\Sd
 - 该实例未开 reasoning parser：`cloud/*` 默认发 `enable_thinking:false`，若打开思考，内容会以 `<think>` 标签进入正文，由后端切分。
 - 本机 8G 显存：`deepseek-r1:7b` 用 `num_ctx=8192` 是安全值，再大容易 OOM。
 - `stream_options` 只能在流式请求里出现，非流式分支必须剔除（vLLM 会 400）。
+- 界面里没有「保存 / 新建 / 删除」按钮：改文件目前只能由模型通过写工具做（这也符合 harness 的用法），
+  人手上的写操作留到需要时再加。
+- 审批只覆盖写盘工具；shell 这类「执行型」工具还不存在，将来加了要复用同一个闸。
+- 撤销不支持跨行区间的精细回滚：改的是整份文件，不是某一段。
+- 预览不做语法高亮：没引第三方高亮库，代码块只有等宽 + 行号，够读但不炫。
 
 ## 后续（见 harness方案.md）
 
-M3：工具调用 + ReAct 循环（`agent/loop.py` 已留缝）· M4：`/v1/chat/completions` 对外 + trace + 金标集回归。
+M3（工具 + ReAct）已落地，见上文「工具调用」一节。下一步 M4：`/v1/chat/completions` 对外 + trace + 金标集回归；工具调用落库（刷新会话保留卡片）也算 M4 的顺手活。
