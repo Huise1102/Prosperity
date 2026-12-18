@@ -36,6 +36,13 @@ class TextDelta(Event):
 
 
 @dataclass(slots=True)
+class TextReset(Event):
+    """本轮已流出的文本作废：守卫触发会重新回答，前端与落库都要清掉旧文本。"""
+    TYPE: ClassVar[str] = "text_reset"
+    reason: str = ""
+
+
+@dataclass(slots=True)
 class ReasoningDelta(Event):
     TYPE: ClassVar[str] = "reasoning"
     text: str
@@ -55,6 +62,34 @@ class ToolResult(Event):
     id: str
     ok: bool
     content: str
+
+
+@dataclass(slots=True)
+class Approval(Event):
+    """写盘前的确认请求：前端弹条，POST /api/approvals/{id} 给结论。"""
+    TYPE: ClassVar[str] = "approval"
+    id: str
+    call_id: str
+    tool: str
+    path: str
+    summary: str
+    added: int = 0
+    removed: int = 0
+    created: bool = False
+    diff: str = ""
+
+
+@dataclass(slots=True)
+class Change(Event):
+    """一次写盘的结果摘要：前端据此在工具卡片上挂「+N −M」，并可跳到 diff。"""
+    TYPE: ClassVar[str] = "change"
+    id: str
+    call_id: str
+    path: str
+    tool: str
+    added: int = 0
+    removed: int = 0
+    created: bool = False
 
 
 @dataclass(slots=True)
