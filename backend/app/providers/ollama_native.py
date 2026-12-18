@@ -64,6 +64,9 @@ class OllamaNativeProvider(Provider):
             },
             "keep_alive": opts.keep_alive or self.cfg.keep_alive,
         }
+        # Ollama 原生协议也认 OpenAI 形状的 tools（0.3+）
+        if opts.tools:
+            payload["tools"] = opts.tools
 
         t0 = time.perf_counter()
         ttft_ms = 0
