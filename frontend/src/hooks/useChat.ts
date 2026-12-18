@@ -2,16 +2,29 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   cancelRun,
   createSession,
+  decideApproval,
   deleteSession,
   fetchMessages,
   fetchModels,
   fetchSessions,
   streamChat,
 } from "../api/client";
-import type { Message, ModelInfo, Session } from "../types";
+import { getEnabledSkills, getPrefs } from "../settings";
+import type { ApprovalInfo, Message, ModelInfo, Session } from "../types";
 
 let seq = 0;
 const uid = () => `m${++seq}-${Date.now().toString(36)}`;
+
+// 上次选的模型：刷新/重开窗口后还停在同一个，避免每次都回到默认
+const MODEL_KEY = "harness.modelId";
+
+function storedModel(): string {
+  try {
+    return localStorage.getItem(MODEL_KEY) || "";
+  } catch {
+    return "";
+  }
+}
 
 export interface ChatState {
   models: ModelInfo[];
@@ -21,39 +34,52 @@ export interface ChatState {
   messages: Message[];
   streaming: boolean;
   error: string | null;
+  /** 每次收到 change 事件 +1：改动面板据此重新拉列表 */
+  changesVersion: number;
+  /** shell 跑完 +1：文件可能被命令改过，树和预览要重读 */
+  fsVersion: number;
+  /** 挂起中的写盘确认（一次只有一个：工具是串行执行的） */
+  approval: ApprovalInfo | null;
+  resolveApproval: (allow: boolean) => Promise<void>;
   setModelId: (id: string) => void;
   send: (input: string) => Promise<void>;
   stop: () => void;
   newSession: () => void;
   openSession: (id: string) => Promise<void>;
   removeSession: (id: string) => Promise<void>;
-  reloadModels: () => Promise<void>;
+  reloadModels: (refresh?: boolean) => Promise<void>;
   dismissError: () => void;
 }
 
 export function useChat(): ChatState {
   const [models, setModels] = useState<ModelInfo[]>([]);
-  const [modelId, setModelIdState] = useState<string>("");
+  const [modelId, setModelIdState] = useState<string>(storedModel);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [changesVersion, setChangesVersion] = useState(0);
+  const [approval, setApproval] = useState<ApprovalInfo | null>(null);
+  const [fsVersion, setFsVersion] = useState(0);
+  const toolNames = useRef<Map<string, string>>(new Map());
 
   const abortRef = useRef<AbortController | null>(null);
   const runIdRef = useRef<string | null>(null);
 
-  const reloadModels = useCallback(async () => {
+  const reloadModels = useCallback(async (refresh = false) => {
     try {
-      const data = await fetchModels();
+      const data = await fetchModels(refresh);
       setModels(data.models);
       setModelIdState((current) => {
-        if (current && data.models.some((m) => m.id === current)) return current;
-        // 默认模型不可用时，自动落到第一个可用的，避免一进来就报错
-        const preferred = data.models.find((m) => m.id === data.default);
-        if (preferred && preferred.status === "up") return preferred.id;
+        const byId = (id: string | null) => data.models.find((m) => m.id === id);
+        const preferred = byId(data.default);
+        // 默认模型可用时，一律跟随默认 —— 避免「设为默认」后右上角 chip 仍停在旧模型
+        if (preferred?.status === "up") return preferred.id;
+        // 默认不可用：手上这个还能用就留着，否则落到第一个可用的
+        if (byId(current)?.status === "up") return current;
         const firstUp = data.models.find((m) => m.status === "up");
-        return firstUp?.id || preferred?.id || data.models[0]?.id || "";
+        return firstUp?.id || current || preferred?.id || data.models[0]?.id || "";
       });
     } catch (err) {
       setError(`模型清单加载失败：${(err as Error).message}`);
@@ -74,18 +100,36 @@ export function useChat(): ChatState {
     void reloadSessions();
   }, [reloadModels, reloadSessions]);
 
-  const setModelId = useCallback((id: string) => setModelIdState(id), []);
+  // 模型状态会随隧道/Ollama/云服务连接变化（尤其服务器模型走 SSH 隧道，起停频繁），
+  // 定期强制重新探测（refresh=true 跳过 10s 探活缓存），让「对话框模型切换面板」与「设置页」保持一致。
+  useEffect(() => {
+    const timer = setInterval(() => {
+      void reloadModels(true);
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [reloadModels]);
+
+  const setModelId = useCallback((id: string) => {
+    setModelIdState(id);
+    try {
+      if (id) localStorage.setItem(MODEL_KEY, id);
+    } catch {
+      /* 隐私模式下只在本次生效 */
+    }
+  }, []);
 
   const newSession = useCallback(() => {
     abortRef.current?.abort();
     setSessionId(null);
     setMessages([]);
     setError(null);
+    setApproval(null);
   }, []);
 
   const openSession = useCallback(async (id: string) => {
     abortRef.current?.abort();
     setError(null);
+    setApproval(null);
     try {
       const data = await fetchMessages(id);
       setSessionId(id);
@@ -160,7 +204,15 @@ export function useChat(): ChatState {
 
       try {
         for await (const ev of streamChat(
-          { input: text, session_id: sid, model_id: modelId },
+          {
+            input: text,
+            session_id: sid,
+            model_id: modelId,
+            // 权限随请求走：只读时后端连写工具的 schema 都不会下发
+            permission: getPrefs().permission,
+            // 设置页勾选的技能，由后端从 skills/*.md 读取并注入 system 上下文
+            skills: getEnabledSkills(),
+          },
           {
             signal: controller.signal,
             onSession: (id) => setSessionId(id),
@@ -170,8 +222,61 @@ export function useChat(): ChatState {
             runIdRef.current = ev.run_id;
           } else if (ev.type === "text") {
             patchLast((m) => ({ ...m, content: m.content + ev.text }));
+          } else if (ev.type === "text_reset") {
+            // 守卫触发重答：清掉刚流出的旧文本，避免一条消息里出现两版答案
+            patchLast((m) => ({ ...m, content: "" }));
           } else if (ev.type === "reasoning") {
             patchLast((m) => ({ ...m, reasoning: (m.reasoning || "") + ev.text }));
+          } else if (ev.type === "tool_call") {
+            // 同一轮可能有多个调用，按到达顺序追加
+            toolNames.current.set(ev.id, ev.name);
+            patchLast((m) => ({
+              ...m,
+              tools: [...(m.tools || []), { id: ev.id, name: ev.name, args: ev.args }],
+            }));
+          } else if (ev.type === "tool_result") {
+            if (toolNames.current.get(ev.id) === "run_shell" && ev.ok) {
+              setFsVersion((v) => v + 1);          // 命令可能改了文件
+            }
+            patchLast((m) => {
+              const tools = m.tools || [];
+              const hit = tools.some((t) => t.id === ev.id);
+              return {
+                ...m,
+                tools: hit
+                  ? tools.map((t) => (t.id === ev.id ? { ...t, ok: ev.ok, result: ev.content } : t))
+                  : [...tools, { id: ev.id, name: "tool", args: "", ok: ev.ok, result: ev.content }],
+              };
+            });
+          } else if (ev.type === "approval") {
+            setApproval({
+              id: ev.id,
+              call_id: ev.call_id,
+              tool: ev.tool,
+              path: ev.path,
+              summary: ev.summary,
+              added: ev.added,
+              removed: ev.removed,
+              created: ev.created,
+              diff: ev.diff,
+            });
+          } else if (ev.type === "change") {
+            patchLast((m) => ({
+              ...m,
+              changes: [
+                ...(m.changes || []),
+                {
+                  id: ev.id,
+                  path: ev.path,
+                  tool: ev.tool,
+                  added: ev.added,
+                  removed: ev.removed,
+                  created: ev.created,
+                  call_id: ev.call_id,
+                },
+              ],
+            }));
+            setChangesVersion((v) => v + 1);
           } else if (ev.type === "usage") {
             patchLast((m) => ({
               ...m,
@@ -206,6 +311,20 @@ export function useChat(): ChatState {
     [modelId, patchLast, reloadSessions, sessionId, streaming],
   );
 
+  const resolveApproval = useCallback(
+    async (allow: boolean) => {
+      const pending = approval;
+      if (!pending) return;
+      setApproval(null);
+      try {
+        await decideApproval(pending.id, allow);
+      } catch (err) {
+        setError(`审批没送出去：${(err as Error).message}`);
+      }
+    },
+    [approval],
+  );
+
   const dismissError = useCallback(() => setError(null), []);
 
   return {
@@ -216,6 +335,10 @@ export function useChat(): ChatState {
     messages,
     streaming,
     error,
+    changesVersion,
+    approval,
+    resolveApproval,
+    fsVersion,
     setModelId,
     send,
     stop,
