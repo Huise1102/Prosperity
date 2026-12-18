@@ -28,6 +28,32 @@ CREATE TABLE IF NOT EXISTS messages (
   created_at  REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
+CREATE TABLE IF NOT EXISTS changes (
+  id          TEXT PRIMARY KEY,
+  session_id  TEXT NOT NULL,
+  run_id      TEXT NOT NULL DEFAULT '',
+  call_id     TEXT NOT NULL DEFAULT '',
+  path        TEXT NOT NULL,
+  tool        TEXT NOT NULL DEFAULT '',
+  before      TEXT NOT NULL DEFAULT '',
+  after       TEXT NOT NULL DEFAULT '',
+  created_new INTEGER NOT NULL DEFAULT 0,
+  added       INTEGER NOT NULL DEFAULT 0,
+  removed     INTEGER NOT NULL DEFAULT 0,
+  created_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_changes_session ON changes(session_id, created_at);
+CREATE TABLE IF NOT EXISTS tool_logs (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id  TEXT NOT NULL,
+  run_id      TEXT NOT NULL DEFAULT '',
+  name        TEXT NOT NULL,
+  args        TEXT NOT NULL DEFAULT '',
+  result      TEXT NOT NULL DEFAULT '',
+  ok          INTEGER NOT NULL DEFAULT 1,
+  created_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tool_logs_session ON tool_logs(session_id, id);
 CREATE TABLE IF NOT EXISTS runs (
   id            TEXT PRIMARY KEY,
   session_id    TEXT NOT NULL,
@@ -38,6 +64,12 @@ CREATE TABLE IF NOT EXISTS runs (
   finish_reason TEXT NOT NULL DEFAULT '',
   error         TEXT NOT NULL DEFAULT '',
   created_at    REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_summaries (
+  session_id TEXT PRIMARY KEY,
+  upto_id    INTEGER NOT NULL DEFAULT 0,
+  content    TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL
 );
 """
 
@@ -78,8 +110,14 @@ class Store:
         return dict(row) if row else None
 
     def delete_session(self, session_id: str) -> None:
+        """删会话时把它的所有派生记录一起收掉。
+
+        以前只删 messages/changes/sessions，runs（还有后来的 tool_logs）会留下孤儿行：
+        界面看不见，但库会一直涨，统计口径也会虚高。
+        """
         with self._lock:
-            self._conn.execute("DELETE FROM messages WHERE session_id=?", (session_id,))
+            for table in ("messages", "changes", "tool_logs", "runs", "session_summaries"):
+                self._conn.execute(f"DELETE FROM {table} WHERE session_id=?", (session_id,))
             self._conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
             self._conn.commit()
 
@@ -113,11 +151,108 @@ class Store:
     def messages(self, session_id: str) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT role,content,reasoning,model_id,created_at FROM messages "
+                "SELECT id,role,content,reasoning,model_id,created_at FROM messages "
                 "WHERE session_id=? ORDER BY id",
                 (session_id,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # ── 历史摘要（P1 自动压缩）────────────────────────────
+    def get_summary(self, session_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM session_summaries WHERE session_id=?", (session_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def save_summary(self, session_id: str, upto_id: int, content: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO session_summaries(session_id,upto_id,content,created_at) "
+                "VALUES(?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET "
+                "upto_id=excluded.upto_id, content=excluded.content, created_at=excluded.created_at",
+                (session_id, upto_id, content, time.time()),
+            )
+            self._conn.commit()
+
+    # ── 工具轨迹（跨轮次取证用）────────────────────────────
+    def add_tool_log(self, session_id: str, run_id: str, name: str,
+                     args: str = "", result: str = "", ok: bool = True) -> None:
+        """记一条工具调用摘要。跨轮次重建上下文时回放，模型才不会
+        「记得自己改过」却拿不出证据，或者反复重读同一个文件。"""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO tool_logs(session_id,run_id,name,args,result,ok,created_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (session_id, run_id, name, args[:400], result[:600],
+                 1 if ok else 0, time.time()),
+            )
+            self._conn.commit()
+
+    def tool_logs(self, session_id: str, limit: int = 8) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT name,args,result,ok,created_at FROM tool_logs "
+                "WHERE session_id=? ORDER BY id DESC LIMIT ?",
+                (session_id, limit),
+            ).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+    # ── 文件改动（M3.9 的「改动可见」）──────────────────────
+    def add_change(self, session_id: str, run_id: str, call_id: str, path: str, tool: str,
+                   before: str, after: str, created: bool, added: int, removed: int) -> dict[str, Any]:
+        cid = f"c_{uuid.uuid4().hex[:12]}"
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO changes(id,session_id,run_id,call_id,path,tool,before,after,"
+                "created_new,added,removed,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (cid, session_id, run_id, call_id, path, tool, before, after,
+                 1 if created else 0, added, removed, now),
+            )
+            self._conn.commit()
+        return {"id": cid, "session_id": session_id, "path": path, "tool": tool,
+                "added": added, "removed": removed, "created": created,
+                "created_new": 1 if created else 0, "created_at": now,
+                "call_id": call_id, "run_id": run_id}
+
+    def list_changes(self, session_id: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
+        """只回摘要：before/after 可能很大，列表里不带。"""
+        limit = max(1, min(limit, 500))
+        with self._lock:
+            if session_id:
+                rows = self._conn.execute(
+                    "SELECT id,session_id,run_id,call_id,path,tool,created_new,added,removed,created_at "
+                    "FROM changes WHERE session_id=? ORDER BY created_at DESC LIMIT ?",
+                    (session_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT id,session_id,run_id,call_id,path,tool,created_new,added,removed,created_at "
+                    "FROM changes ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def changes_full(self, session_id: str, path: str | None = None) -> list[dict[str, Any]]:
+        """按时间正序取整条记录（含 before/after），整组撤销要用。"""
+        with self._lock:
+            if path:
+                rows = self._conn.execute(
+                    "SELECT * FROM changes WHERE session_id=? AND path=? ORDER BY created_at, id",
+                    (session_id, path),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM changes WHERE session_id=? ORDER BY created_at, id",
+                    (session_id,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_change(self, change_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM changes WHERE id=?", (change_id,)).fetchone()
+        return dict(row) if row else None
 
     # ── 运行记录（M4 的观测打底）────────────────────────────
     def add_run(self, session_id: str, model_id: str, ttft_ms: int, prompt_tokens: int,
