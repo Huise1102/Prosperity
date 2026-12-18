@@ -7,7 +7,7 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $desktopDir = Join-Path $root "desktop"
 $electron = Join-Path $desktopDir "node_modules\electron\dist\electron.exe"
-$icon = Join-Path $desktopDir "build\icon.ico"
+$icon = Join-Path $desktopDir "build\icon-c2.ico"
 
 $targets = @(
   (Join-Path ([Environment]::GetFolderPath("Desktop")) "Prosperity Harness.lnk"),
