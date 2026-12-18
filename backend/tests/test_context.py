@@ -1,9 +1,28 @@
-from app.agent.context import estimate_tokens, messages_tokens, trim
+from app.agent.context import estimate_tokens, mask_observations, messages_tokens, trim
 from app.core.types import ChatMessage
 
 
 def m(role: str, content: str) -> ChatMessage:
     return ChatMessage(role=role, content=content)
+
+
+def tool(i: int, content: str) -> ChatMessage:
+    return ChatMessage(role="tool", content=content, name="read_file", tool_call_id=f"c{i}")
+
+
+def test_masks_old_tool_outputs_but_keeps_recent():
+    msgs = [tool(i, "x" * 2000) for i in range(8)]
+    out, masked = mask_observations(msgs)
+    assert masked == 2                      # 8 - MASK_KEEP
+    assert "已省略" in out[0].content
+    assert out[0].tool_call_id == "c0"      # 配对信息不能丢
+    assert out[-1].content == "x" * 2000    # 最近 6 条保持原文
+
+
+def test_mask_skips_small_outputs():
+    msgs = [tool(i, "ok") for i in range(8)]
+    _, masked = mask_observations(msgs)
+    assert masked == 0
 
 
 def test_estimate_chinese_and_ascii():
@@ -45,3 +64,33 @@ def test_fits_within_budget():
     out = trim(msgs, context_window=2048, max_tokens=256)
     assert len(out) < len(msgs)
     assert out[-1].content == "好" * 200
+
+
+def test_trim_notice_merged_into_system():
+    """裁剪后要留一句「历史已丢、动手前先取证」，且不能破坏 system→user 顺序。"""
+    msgs = [
+        m("system", "s"),
+        m("user", "x" * 8000),
+        m("assistant", "y" * 8000),
+        m("user", "当前问题"),
+    ]
+    out = trim(msgs, context_window=1200, max_tokens=256)
+    assert out[0].role == "system"
+    assert "已被裁剪" in out[0].content and "read_file" in out[0].content
+    assert out[1].role == "user"
+    assert out[-1].content == "当前问题"
+
+
+def test_trim_notice_merged_into_system():
+    """裁剪后要留一句「历史已丢、动手前先取证」，且不能破坏 system→user 顺序。"""
+    msgs = [
+        m("system", "s"),
+        m("user", "x" * 8000),
+        m("assistant", "y" * 8000),
+        m("user", "当前问题"),
+    ]
+    out = trim(msgs, context_window=1200, max_tokens=256)
+    assert out[0].role == "system"
+    assert "已被裁剪" in out[0].content and "read_file" in out[0].content
+    assert out[1].role == "user"
+    assert out[-1].content == "当前问题"
