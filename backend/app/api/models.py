@@ -32,7 +32,8 @@ async def list_models(refresh: bool = False) -> dict:
         if not detail and mismatch:
             shown = ", ".join(health.models[:5])
             detail = f"配置的 model={cfg.model} 不在后端列表里，实际可用：{shown}"
-        models.append(_row(cfg, health.ok, health.models, detail, health.latency_ms,
+        # 后端活着但没这个模型 → 仍然选不了，标 down 才不会让人以为能直接聊
+        models.append(_row(cfg, health.ok and not mismatch, health.models, detail, health.latency_ms,
                            health.max_model_len))
 
     return {"default": settings.default_model_id, "models": models}
@@ -55,6 +56,7 @@ def _row(cfg, ok: bool, available: list[str], detail: str, latency_ms: int,
         "context_window_configured": cfg.context_window,
         "context_window_source": "probe" if max_model_len else "config",
         "thinking": cfg.thinking,
+        "tools": cfg.tools,
         "detail": detail,
         "available_models": available[:10],
     }
