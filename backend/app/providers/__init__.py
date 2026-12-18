@@ -44,3 +44,8 @@ async def aclose_all() -> None:
         await provider.aclose()
     _instances.clear()
     _health.clear()
+
+
+async def invalidate() -> None:
+    """配置变更后清 provider 实例与探活缓存（异步关闭旧连接）。"""
+    await aclose_all()
