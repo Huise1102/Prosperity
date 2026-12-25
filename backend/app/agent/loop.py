@@ -659,7 +659,10 @@ async def run_turn(
             "steps": step,
             "wrote": wrote,
             "fetched": fetched,
-            "guards": nudged + weather_nudged + repeat_nudged + digits_nudged + place_nudged,
+            "guards": (
+                nudged + weather_nudged + repeat_nudged + digits_nudged
+                + place_nudged + create_nudged + oversize_nudged
+            ),
             "prompt_tokens": total.prompt_tokens,
             "completion_tokens": total.completion_tokens,
         },
