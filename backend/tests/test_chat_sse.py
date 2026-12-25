@@ -156,10 +156,13 @@ providers:
         assert usage["completion_tokens"] == 16
         assert events[-1]["reason"] == "stop"
 
-        # 每条回答带一份执行轨迹：上下文装配 + 两轮模型调用 + 一次工具执行
+        # 每条回答带一份执行轨迹：会话准备 → 上下文装配 → 意图判定 → 两轮模型调用 → 工具 → 收尾
         trace = next(e for e in events if e["type"] == "trace")["trace"]
         node_names = [n["node"] for n in trace["nodes"]]
-        assert node_names[0] == "context"
+        assert node_names[0] == "session"
+        assert node_names[1] == "context"
+        assert "intent" in node_names
+        assert node_names[-1] == "finalize"
         assert node_names.count("model_call") == 2
         assert node_names.count("tool_call") == 1
         assert trace["steps"] == 2 and trace["tool_calls"] == 1
@@ -181,7 +184,7 @@ providers:
     assert "42" in messages[-1]["content"]
     # 刷新会话再看，轨迹跟着回答一起回来了
     assert messages[-1]["trace"]["trace_id"] == trace["trace_id"]
-    assert [n["node"] for n in messages[-1]["trace"]["nodes"]][0] == "context"
+    assert [n["node"] for n in messages[-1]["trace"]["nodes"]][0] == "session"
 
 
 def test_at_mention_injects_file_context(mock_backend, tmp_path, monkeypatch):
