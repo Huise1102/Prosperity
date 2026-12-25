@@ -29,6 +29,14 @@ export interface Session {
   n?: number;
 }
 
+/** 任务清单项状态：待办 / 进行中 / 已完成 */
+export type PlanStatus = "pending" | "in_progress" | "completed";
+
+export interface PlanItem {
+  content: string;
+  status: PlanStatus;
+}
+
 export interface ToolRun {
   id: string;
   name: string;
@@ -54,6 +62,31 @@ declare global {
   }
 }
 
+/** 一条回答的执行轨迹节点（对应后端 agent/trace.py 的 add 调用） */
+export interface TraceNodeInfo {
+  node: string;
+  elapsed_ms?: number;
+  input?: Record<string, unknown>;
+  output?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+/** 整轮执行轨迹：SSE 的 trace 事件 / 历史消息里随回答一起落库 */
+export interface TraceInfo {
+  trace_id: string;
+  run_id?: string;
+  session_id?: string;
+  created_at?: string;
+  message?: string;
+  model?: string;
+  finish?: string;
+  steps?: number;
+  tool_calls?: number;
+  elapsed_ms?: number;
+  usage?: { prompt_tokens: number; completion_tokens: number; ttft_ms: number };
+  nodes: TraceNodeInfo[];
+}
+
 export interface Message {
   id: string;
   role: "user" | "assistant" | "system" | "tool";
@@ -66,6 +99,10 @@ export interface Message {
   error?: string;
   /** 这一轮里模型改过的文件（跟 tool_call id 对应） */
   changes?: ChangeInfo[];
+  /** 这一轮的执行轨迹（每段回答一个） */
+  trace?: TraceInfo | null;
+  /** 模型这一轮维护的任务清单（整份覆盖，空则不显示） */
+  plan?: PlanItem[];
 }
 
 export type HarnessEvent =
@@ -73,6 +110,7 @@ export type HarnessEvent =
   | { type: "text"; text: string }
   | { type: "text_reset"; reason: string }
   | { type: "reasoning"; text: string }
+  | { type: "trace"; trace: TraceInfo }
   | { type: "tool_call"; id: string; name: string; args: string }
   | { type: "tool_result"; id: string; ok: boolean; content: string }
   | {
@@ -85,6 +123,7 @@ export type HarnessEvent =
       removed: number;
       created: boolean;
     }
+  | { type: "plan"; items: PlanItem[] }
   | { type: "usage"; prompt_tokens: number; completion_tokens: number; ttft_ms: number }
   | {
       type: "approval";
