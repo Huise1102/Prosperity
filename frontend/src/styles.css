@@ -767,6 +767,175 @@ body {
   overflow-y: auto;
 }
 
+/* 执行轨迹弹窗（点统计行里的 Trace 打开） */
+.trace-modal {
+  width: min(760px, 100%);
+  max-height: min(80vh, 720px);
+  display: flex;
+  flex-direction: column;
+  padding: 16px 18px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: var(--shadow-lg);
+}
+
+.trace-modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.trace-body {
+  padding: 10px 2px 2px;
+  overflow-y: auto;
+}
+
+.trace-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 0 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.trace-metrics strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.trace-model {
+  margin-left: auto;
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 10.5px;
+}
+
+.trace-hint {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-soft, rgba(127, 127, 127, 0.08));
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+/* 自动检查回灌的错误摘要：可能几十行，给个可滚动的代码块，别撑爆弹窗 */
+.trace-hint-pre {
+  margin: 6px 0 0;
+  padding: 6px 8px;
+  max-height: 150px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-soft);
+}
+
+.trace-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.trace-step {
+  display: flex;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.trace-index {
+  flex: 0 0 auto;
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 10.5px;
+  color: var(--muted);
+  padding-top: 1px;
+}
+
+.trace-step-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.trace-step-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.trace-step-head strong {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.trace-step-head code {
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.trace-step-ms {
+  margin-left: auto;
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.trace-step-sub {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--text-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trace-io,
+.trace-raw {
+  margin-top: 6px;
+}
+
+.trace-io summary,
+.trace-raw summary {
+  font-size: 11px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.trace-io pre,
+.trace-raw pre {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--hover);
+  border: 1px solid var(--line);
+  color: var(--text-soft);
+  font-size: 11px;
+  line-height: 1.6;
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
 /* 工具调用卡片（M3 ReAct） */
 .tools {
   display: flex;
@@ -876,6 +1045,91 @@ body {
   word-break: break-word;
   max-height: 260px;
   overflow-y: auto;
+}
+
+/* 任务清单卡片：模型 todo_write 的整份清单，覆盖式刷新 */
+.plan-card {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--accent);
+  border-radius: 10px;
+  background: var(--hover);
+}
+
+.plan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.plan-title {
+  font-size: 12px;
+  color: var(--text-soft);
+  letter-spacing: 0.3px;
+}
+
+.plan-count {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.plan-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.plan-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-soft);
+}
+
+/* 空心圆点：待办 */
+.plan-dot {
+  flex: 0 0 auto;
+  width: 9px;
+  height: 9px;
+  margin-top: 4px;
+  border: 1px solid var(--muted);
+  border-radius: 50%;
+  background: transparent;
+  box-sizing: border-box;
+}
+
+/* 半填充 + 高亮边框：进行中 */
+.plan-item.run .plan-dot {
+  border-color: var(--accent);
+  background: linear-gradient(90deg, var(--accent) 50%, transparent 50%);
+}
+
+.plan-item.run .plan-text {
+  color: var(--text);
+}
+
+/* 实心点 + 灰字删除线：已完成 */
+.plan-item.done .plan-dot {
+  border-color: var(--ok);
+  background: var(--ok);
+}
+
+.plan-item.done .plan-text {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.plan-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 /* 打字机 */
@@ -1323,6 +1577,12 @@ body {
 
 .attach-x:hover {
   color: var(--text);
+}
+
+.prefs-hint {
+  margin: 0 0 10px;
+  font-size: 11.5px;
+  color: var(--muted);
 }
 
 /* @ 补全候选 */
@@ -2320,6 +2580,52 @@ body {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 4px;
+}
+
+.prefs-block {
+  margin: 0 0 12px;
+  padding: 12px 13px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+}
+
+.prefs-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.prefs-editor {
+  display: block;
+  width: 100%;
+  min-height: 160px;
+  padding: 8px 10px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.65;
+  resize: vertical;
+}
+
+.prefs-editor:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.prefs-count {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.prefs-count.over {
+  color: var(--danger-text);
 }
 
 .skill-foot-actions {
