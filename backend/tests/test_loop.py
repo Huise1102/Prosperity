@@ -432,7 +432,88 @@ def test_unsupported_places_filters_generic_and_supported():
     assert loop._unsupported_places("以上信息来自苏州天气预报。", "苏州天气") == []
 
 
-def testasks_clarification_skips_hard_data():
+def test_wants_create_matches_new_program_requests():
+    """「写一个贪吃蛇游戏」= 新建产出物；问代码含义、改已有文件都不算。"""
+    def hist(text: str) -> list[ChatMessage]:
+        return [ChatMessage(role="user", content=text)]
+
+    assert loop._wants_create(hist("一个程序写一个贪吃蛇游戏"))
+    assert loop._wants_create(hist("帮我写个 Python 脚本"))
+    assert loop._wants_create(hist("做一个网页"))
+    assert not loop._wants_create(hist("这个程序是干嘛的"))
+    assert not loop._wants_create(hist("解释一下这段代码"))
+
+
+async def test_create_guard_forces_file_when_code_only_pasted(monkeypatch):
+    """只要贴代码不建文件 → 打回一轮，要求 write_file；第二轮真写盘就放行。"""
+    code = "```python\nprint('hi')\n```"
+    fake = patch(monkeypatch, FakeProvider([
+        [TextDelta(f"给你写好了：\n{code}"), End(reason="stop")],
+        [
+            ToolCall(id="c1", name="write_file", args='{"path": "snake.py", "content": "x"}'),
+            End(reason="tool_calls"),
+        ],
+        [TextDelta("已写入 snake.py，运行：python snake.py"), End(reason="stop")],
+    ]))
+
+    async def fake_call(name, args):
+        return True, "已写入"
+
+    monkeypatch.setattr(loop.tools, "call", fake_call)
+    trace = Trace(run_id="r", session_id="s", model="test-model")
+
+    events = await collect(
+        make_cfg(max_steps=4),
+        [ChatMessage(role="user", content="一个程序写一个贪吃蛇游戏")],
+        trace=trace,
+    )
+
+    assert any(
+        n["node"] == "guard" and n["input"].get("reason") == "create" for n in trace.nodes
+    )
+    assert kinds(events).count("text_reset") == 1
+    # 纠正提示必须真的进了下一轮 prompt
+    nudge = "".join(m.content for m in fake.calls[1][0] if m.role == "system")
+    assert "没有创建任何文件" in nudge
+    assert events[-1].reason == "stop"
+
+
+async def test_oversize_shell_command_nudges_to_write_file(monkeypatch):
+    """run_shell 因命令过长失败 → 提示先落盘再执行，而不是让用户自己存文件。"""
+    fake = patch(monkeypatch, FakeProvider([
+        [
+            ToolCall(id="c1", name="run_shell", args='{"command": "python -c \\"x\\""}'),
+            End(reason="tool_calls"),
+        ],
+        [
+            ToolCall(id="c2", name="write_file", args='{"path": "a.py", "content": "x"}'),
+            End(reason="tool_calls"),
+        ],
+        [TextDelta("已写入 a.py。"), End(reason="stop")],
+    ]))
+
+    async def fake_call(name, args):
+        if name == "run_shell":
+            return False, "工具 run_shell 执行失败：命令过长（>2000 字符）"
+        return True, "已写入"
+
+    monkeypatch.setattr(loop.tools, "call", fake_call)
+    trace = Trace(run_id="r", session_id="s", model="test-model")
+
+    await collect(
+        make_cfg(max_steps=4),
+        [ChatMessage(role="user", content="运行一下")],
+        trace=trace,
+    )
+
+    assert any(
+        n["node"] == "guard" and n["input"].get("reason") == "oversize" for n in trace.nodes
+    )
+    second = fake.calls[1][0]
+    assert any(m.role == "system" and "命令过长" in m.content for m in second)
+
+
+def test_asks_clarification_skips_hard_data():
     """追问句才放过实时取证闸；已经在报数据的、或者没在问句的，不算追问。"""
     assert loop.asks_clarification("请问你在哪个城市或地区？")
     # 实测原话：没问号，但是标准追问
