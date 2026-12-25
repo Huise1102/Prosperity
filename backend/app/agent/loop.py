@@ -128,6 +128,72 @@ def _unsupported_numbers(said: str, evidence: str) -> list[str]:
     return sorted(missing)
 
 
+# 实体取证：实测里用户只说「今天天气怎么样」，模型就把搜索结果的默认城市（IP 定位）
+# 当成了用户所在地，数字全对、对象全错——数字闸管不到这种错误，只能单独拦地名。
+PLACE_NUDGE = (
+    "【系统检查】你上一版回答里的地名用户从没说过，它们来自检索结果里的默认城市"
+    "（按用户 IP 定位），不能当成用户的所在地。\n"
+    "现在重新回答：先说明你无法确定用户所在城市，请用户给出城市或地区；"
+    "在拿到地点之前，不要给任何具体城市名、气温、湿度、价格。\n"
+    "注意：不要复述、不要引用、也不要解释你被作废的那一版内容——"
+    "用户没说过任何地点，回答里出现具体地名只会让用户困惑。"
+)
+# 地名后缀粗筛：正文里「XX市 / XX区 / XX县」很常见，够用且不引额外依赖
+_PLACE_RE = re.compile(r"([\u4e00-\u9fa5]{2,6})(?:市|区|县|镇|州)")
+# 直接跑正则会把前后虚词黏进地名（「当前苏州的天气」→「当前苏」、
+# 「信息来自苏州天气预报」→「于天气网的苏」），所以先按虚词切片段再匹配。
+_PLACE_SPLIT_RE = re.compile(
+    r"[的了在于是为、，。；：！？\s（）()\[\]「」“”\"'—…]"
+    r"|来自|以上|根据|来源|当前|目前|现在|今天|明天|昨天|前天"
+)
+# 行政区划泛称，命中它们不代表「编造了用户没说的地点」
+_GENERIC_PLACES = {
+    "市区", "城区", "地区", "辖区", "小区", "园区", "景区", "社区",
+    "开发区", "自治区", "地级市", "县级市", "全市", "全省", "全国",
+}
+# 「个城市 / 哪个市 / 该地区」这类指代词也会命中后缀，但不是地名
+_NON_PLACE_HEADS = "个哪该这那本各某全"
+# 残留的前导词（片段切分之后仍可能出现）
+_PLACE_NOISE_HEADS = ("今天", "明天", "昨天", "前天", "目前", "现在", "当地", "该地")
+
+
+def _last_user_text(history: list[ChatMessage]) -> str:
+    for msg in reversed(history):
+        if msg.role == "user":
+            return msg.content
+    return ""
+
+
+def _unsupported_places(said: str, user_text: str) -> list[str]:
+    """回答里出现、用户却从没提过的地名。
+
+    只按行政区划后缀做粗筛，并且「用户已经给过地点」时整体放行：
+    回答里只要有一处地名与用户的话对得上，就不属于「凭空假设所在地」。
+    """
+    if not said or not user_text:
+        return []
+    segments = [s for s in _PLACE_SPLIT_RE.split(said) if s]
+    names = [n.strip() for seg in segments for n in _PLACE_RE.findall(seg)]
+    cleaned: list[str] = []
+    for name in names:
+        for noise in _PLACE_NOISE_HEADS:
+            if name.startswith(noise):
+                name = name[len(noise):]
+        # 泛称按「包含」判：「城市或地区」这种被正则整块吃进来的也要放过
+        if (
+            len(name) >= 2
+            and name[0] not in _NON_PLACE_HEADS
+            and not any(g in name for g in _GENERIC_PLACES)
+        ):
+            cleaned.append(name)
+    names = cleaned
+    if not names:
+        return []
+    if any(n in user_text or n[:2] in user_text for n in names):
+        return []
+    return list(dict.fromkeys(names))
+
+
 # 弱模型最常见的失败不是改错，而是「只把结果写在回复里，文件一个字节没动」。
 # 这道闸在整轮结束时兜一次：有改动意图但没有任何写工具成功 → 追加一轮强制纠正。
 EDIT_NUDGE = (
@@ -158,6 +224,30 @@ REPEAT_TOOL_NUDGE = (
     "【系统检查】你把同一个工具调用重复执行了多次（参数完全相同）。"
     "它的结果已经在上下文里，不要再调用；换参数，或直接依据已有结果回答。"
 )
+# 新建产出物的落盘闸：实测「写一个贪吃蛇游戏」模型只在回复里贴 3840 字代码，
+# 工作区里一个文件都没建；用户说「运行」时又把整段代码塞进 run_shell -c，超长直接失败。
+CREATE_INTENT_WORDS = (
+    "写一个", "写个", "做一个", "做个", "生成一个", "生成个", "帮我写", "帮我做",
+    "实现一个", "实现个", "开发一个", "开发个", "搭一个", "搭个", "创建一个", "创建个",
+)
+CREATE_NOUNS = (
+    "程序", "脚本", "游戏", "页面", "网页", "工具", "应用", "demo", "示例", "网站", "小程序",
+)
+CREATE_NUDGE = (
+    "【系统检查】用户要你新建一个可运行的东西（程序/脚本/游戏/页面），"
+    "但你这一轮只在回复里贴了代码，工作区里没有创建任何文件——这不算完成。\n"
+    "现在必须这么做：\n"
+    "1) 用 write_file 把完整代码写进工作区，文件自己取个合适的名字（如 snake.py）；\n"
+    "2) 再告诉用户文件路径和怎么运行。\n"
+    "用户还说了「运行」的话，写完接着用 run_shell 执行 `python 文件名`；"
+    "禁止把整段代码塞进 `python -c`——超过 2000 字符会直接失败。"
+)
+# run_shell 因为命令太长被拒：正确做法是先落盘再执行，不是让用户自己存文件
+OVERSIZE_NUDGE = (
+    "【系统检查】你刚才那条 run_shell 因为命令过长（超过 2000 字符）没执行。\n"
+    "不要改成「让用户自己保存再运行」，也不要把代码截短重试：\n"
+    "先用 write_file 把完整代码写成文件，再用 run_shell 执行 `python 文件名`。"
+)
 # 任务清单提醒：工具结果会被上下文清理抹掉，所以清单每轮按需补回 prompt。
 PLAN_NOTE = (
     "【当前任务清单】\n{body}\n"
@@ -182,6 +272,29 @@ def _wants_realtime(history: list[ChatMessage]) -> bool:
             continue
         return any(w in msg.content for w in REALTIME_WORDS)
     return False
+
+
+# 追问句识别：模型在问「你是哪个城市」时本来就还没查，实时取证与地名取证都不该再逼它，
+# 否则又会把搜索引擎按 IP 定位的默认城市当成用户所在地。带硬数据的不算追问。
+CLARIFY_WORDS = ("城市", "地区", "地点", "位置", "哪里", "哪个", "哪座")
+_CLARIFY_PHRASES = (
+    "请问", "请告诉", "请告知", "请提供", "告诉我", "麻烦告诉", "麻烦提供",
+    "需要知道", "需要提供", "无法确定", "不确定你", "例如", "比如",
+)
+_MISSING_WORDS = ("没有提供", "未提供", "没提供", "无法", "不清楚")
+_HARD_DATA_RE = re.compile(r"\d+\s*(?:℃|°C|度|%|毫米|级)")
+
+
+def asks_clarification(said: str) -> bool:
+    """这句话是不是在向用户追问缺失参数（而不是在下结论）。"""
+    if _HARD_DATA_RE.search(said):
+        return False
+    if any(p in said for p in _CLARIFY_PHRASES):
+        return True
+    if not any(w in said for w in CLARIFY_WORDS):
+        return False
+    # 没有问号也在追问的写法：「您没有提供城市信息」「请说明地区」
+    return ("?" in said or "？" in said) or any(w in said for w in _MISSING_WORDS)
 
 
 def _is_repeat(history: list[ChatMessage], said: str) -> bool:
@@ -267,6 +380,7 @@ async def run_turn(
     weather_nudged = 0   # 实时信息强制取证已用次数
     repeat_nudged = 0    # 重复回答纠正已用次数
     digits_nudged = 0    # 数字取证纠正已用次数
+    place_nudged = 0     # 地点取证纠正已用次数
     evidence: list[str] = []   # 本轮成功工具输出，供数字取证比对
     changed: list[str] = []    # 本轮写盘落到的工作区相对路径（检查命令的 when 靠它匹配）
     checked = False            # 本轮是否已跑过自动检查（每轮只跑一次）
@@ -340,7 +454,12 @@ async def run_turn(
                 history.append(ChatMessage(role="system", content=EDIT_NUDGE))
                 continue
             # 实时信息闸：没有成功 fetch 过正文就结束 → 强制再取证一轮。
-            if cfg.tools and weather_nudged == 0 and _wants_realtime(history) and not fetched:
+            # 但在向用户追问缺失参数（如「你是哪个城市」）时不能触发：
+            # 那种情况下还没查是正常的，逼它去 search 只会又把默认城市当成用户所在地。
+            if (
+                cfg.tools and weather_nudged == 0 and _wants_realtime(history)
+                and not fetched and not asks_clarification(said)
+            ):
                 weather_nudged += 1
                 trace.add("guard", input={"reason": "realtime", "round": step},
                           output={"action": "retry"})
@@ -371,6 +490,25 @@ async def run_turn(
                         role="system",
                         content=DIGIT_NUDGE.format(nums="、".join(missing)),
                     )
+                )
+                continue
+            # 地点取证闸：实时类问题里，回答的地名必须是用户说过的。
+            # 实测「今天天气怎么样」会被模型套上检索结果的默认城市，数字全对、对象全错。
+            # 追问句（「请问你在哪个城市」）里的「城市/地区」会被正则当成地名，要整体跳过。
+            places = (
+                _unsupported_places(said, _last_user_text(history))
+                if _wants_realtime(history) and not asks_clarification(said)
+                else []
+            )
+            if place_nudged == 0 and places and len(said) >= 10:
+                place_nudged += 1
+                trace.add("guard", input={"reason": "place", "round": step},
+                          output={"action": "retry", "places": places})
+                # 不把被作废的回答写回 history：模型会把它当「用户提过的内容」照抄进新回答，
+                # 实测会输出「您提到的湛江赤坎」，而用户从没说过这个地名。
+                yield TextReset(reason="place")
+                history.append(
+                    ChatMessage(role="system", content=PLACE_NUDGE)
                 )
                 continue
             break
@@ -474,6 +612,20 @@ async def run_turn(
             break
 
     tools.reset_context(token)
+    # 收尾节点：把「这一轮到底跑成什么样」压成一条，Trace 里能一眼看到终止原因与总量
+    trace.add(
+        "finalize",
+        elapsed_ms=int((time.perf_counter() - started) * 1000),
+        input={"finish": finish},
+        output={
+            "steps": step,
+            "wrote": wrote,
+            "fetched": fetched,
+            "guards": nudged + weather_nudged + repeat_nudged + digits_nudged + place_nudged,
+            "prompt_tokens": total.prompt_tokens,
+            "completion_tokens": total.completion_tokens,
+        },
+    )
     if finish != "error":
         yield total                               # 出错时 token 数不可信，干脆不发
     yield End(reason=finish, elapsed_ms=int((time.perf_counter() - started) * 1000))
