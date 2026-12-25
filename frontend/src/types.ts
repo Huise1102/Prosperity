@@ -145,6 +145,8 @@ export interface WorkspaceInfo {
   root: string;
   name: string;
   exists: boolean;
+  /** 最近切换过的工作区，新的在前；切换弹窗拿它做快捷入口 */
+  recent?: string[];
   deny_dirs: string[];
   max_text_bytes: number;
 }
