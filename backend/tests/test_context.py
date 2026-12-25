@@ -13,16 +13,25 @@ def tool(i: int, content: str) -> ChatMessage:
 def test_masks_old_tool_outputs_but_keeps_recent():
     msgs = [tool(i, "x" * 2000) for i in range(8)]
     out, masked = mask_observations(msgs)
-    assert masked == 2                      # 8 - MASK_KEEP
+    assert len(masked) == 7                 # 8 - MASK_KEEP(1)
     assert "已省略" in out[0].content
     assert out[0].tool_call_id == "c0"      # 配对信息不能丢
-    assert out[-1].content == "x" * 2000    # 最近 6 条保持原文
+    assert out[-1].content == "x" * 2000    # 只保留最后一次的原文
 
 
 def test_mask_skips_small_outputs():
     msgs = [tool(i, "ok") for i in range(8)]
     _, masked = mask_observations(msgs)
-    assert masked == 0
+    assert masked == []
+
+
+def test_mask_keeps_last_of_three():
+    """一轮里 search→fetch→fetch：回答那轮只留最后一次结果，前两次换成占位符。"""
+    msgs = [tool(1, "s" * 1200), tool(2, "p" * 3000), tool(3, "q" * 3000)]
+    out, masked = mask_observations(msgs)
+    assert masked == ["read_file", "read_file"]
+    assert "已省略" in out[0].content and "已省略" in out[1].content
+    assert out[2].content == "q" * 3000
 
 
 def test_estimate_chinese_and_ascii():
