@@ -13,7 +13,7 @@ import { fetchChangeGroups, fetchWorkspace, revertAll, revertFile } from "./api/
 import { useChat } from "./hooks/useChat";
 import type { ChangeGroup, SessionFilter, WorkspaceInfo } from "./types";
 
-type SettingsTab = "general" | "models" | "skills" | "plugins";
+type SettingsTab = "general" | "models" | "skills" | "prefs" | "plugins";
 
 const SIDEBAR_KEY = "harness.sidebar";
 const PANEL_KEY = "harness.panelWidth";
