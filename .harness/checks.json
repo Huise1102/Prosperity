@@ -1,0 +1,14 @@
+[
+  {
+    "name": "后端测试",
+    "cmd": "python -m pytest -q -x",
+    "cwd": "backend",
+    "when": ["backend/**/*.py"]
+  },
+  {
+    "name": "前端类型检查",
+    "cmd": "pnpm exec tsc --noEmit",
+    "cwd": "frontend",
+    "when": ["frontend/**/*.ts", "frontend/**/*.tsx"]
+  }
+]
