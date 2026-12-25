@@ -274,6 +274,18 @@ def _wants_realtime(history: list[ChatMessage]) -> bool:
     return False
 
 
+def _wants_create(history: list[ChatMessage]) -> bool:
+    """最后一条 user 消息是否要求新建一个程序/脚本/页面这类产出物。"""
+    for msg in reversed(history):
+        if msg.role != "user":
+            continue
+        text = msg.content.lower()
+        return any(w in text for w in CREATE_INTENT_WORDS) and any(
+            n in text for n in CREATE_NOUNS
+        )
+    return False
+
+
 # 追问句识别：模型在问「你是哪个城市」时本来就还没查，实时取证与地名取证都不该再逼它，
 # 否则又会把搜索引擎按 IP 定位的默认城市当成用户所在地。带硬数据的不算追问。
 CLARIFY_WORDS = ("城市", "地区", "地点", "位置", "哪里", "哪个", "哪座")
