@@ -53,6 +53,17 @@ def test_build_block_ignores_unknown_and_caps_count():
     assert skills.build_block(many).count("### ") == 1
 
 
+def test_menu_only_lists_ids_and_descriptions():
+    text = skills.menu(["code-review", "doc-writing"])
+    assert "- code-review：" in text
+    assert "load_skill" in text
+    # 菜单不下发正文：正文的二级标题不该出现，长度也远小于整份注入
+    assert "### " not in text
+    assert len(text) < len(skills.build_block(["code-review", "doc-writing"]))
+    assert skills.menu([]) == ""
+    assert skills.menu(["no_such_skill"]) == ""
+
+
 def test_api_lists_skills(client):
     body = client.get("/api/skills").json()
     items = body["skills"]
