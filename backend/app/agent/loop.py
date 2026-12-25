@@ -415,6 +415,7 @@ async def run_turn(
         text_parts: list[str] = []
         calls: list[tuple[str, ToolCall]] = []
         failed = False
+        oversized = False     # 本轮是否出现「run_shell 命令过长」的失败
         round_finish = ""
         round_ttft = 0
 
