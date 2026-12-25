@@ -264,6 +264,15 @@ export default function App() {
           onDelete={(id) => void chat.removeSession(id)}
           onOpenFile={openFile}
           onOpenSettings={() => openSettings("general")}
+          onWorkspaceSwitched={() => {
+            // 换了工作区：根名字、预览、文件树全部跟着刷新；旧预览路径在新根下无意义
+            setPreviewPath(null);
+            setPreviewOpen(false);
+            setFsRefreshKey((k) => k + 1);
+            fetchWorkspace()
+              .then(setWs)
+              .catch(() => setWs(null));
+          }}
           className={collapsed && !narrow ? "collapsed" : navOpen ? "open" : ""}
         />
 
