@@ -570,6 +570,9 @@ async def run_turn(
                 )
                 if ok and tc.name in tools.WRITE_TOOLS:
                     wrote = True
+                # 超长命令被拒：记下来，这一批跑完提示它改成「先落盘再执行」
+                if not ok and tc.name == "run_shell" and "命令过长" in out:
+                    oversized = True
                 if ok and tc.name == "fetch":
                     fetched = True
                 # search 在天气意图下会代抓正文：算作已取证，实时取证闸不再追加一轮
