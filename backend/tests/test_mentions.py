@@ -5,7 +5,10 @@ from __future__ import annotations
 from app.agent import mentions
 
 
-def test_injects_markdown_with_fence():
+def test_injects_markdown_with_fence(monkeypatch, tmp_path):
+    """用临时工作区里的文件断言注入格式：真实 README 会长大，不能拿它当固定夹具。"""
+    monkeypatch.setenv("HARNESS_WORKSPACE", str(tmp_path))
+    (tmp_path / "README.md").write_bytes("# 说明\n\n正文\n".encode())
     block, used = mentions.build("看一下 @README.md 讲了什么")
     assert used == ["README.md"]
     assert block.startswith("用户用 @ 引用")
