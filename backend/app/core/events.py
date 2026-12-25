@@ -93,11 +93,25 @@ class Change(Event):
 
 
 @dataclass(slots=True)
+class PlanEvent(Event):
+    """任务清单更新：模型调 todo_write 后推送整份清单，前端覆盖式渲染。"""
+    TYPE: ClassVar[str] = "plan"
+    items: list[dict[str, str]]
+
+
+@dataclass(slots=True)
 class Usage(Event):
     TYPE: ClassVar[str] = "usage"
     prompt_tokens: int = 0
     completion_tokens: int = 0
     ttft_ms: int = 0
+
+
+@dataclass(slots=True)
+class TraceEvent(Event):
+    """整轮执行轨迹：前端挂在回答下方，展开可看每个处理节点。"""
+    TYPE: ClassVar[str] = "trace"
+    trace: dict[str, Any]
 
 
 @dataclass(slots=True)
