@@ -2825,14 +2825,131 @@ body {
 }
 
 .tree-root {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 55%;
+  padding: 3px 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: none;
   font-size: 11px;
   letter-spacing: 0.3px;
   text-transform: uppercase;
   color: var(--faint);
   overflow: hidden;
+  cursor: pointer;
+}
+
+.tree-root:hover {
+  border-color: var(--line);
+  color: var(--text);
+}
+
+.tree-root-name {
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 切换工作区弹窗 */
+.ws-picker {
+  width: min(520px, calc(100vw - 48px));
+  padding: 18px 20px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
+}
+
+.ws-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.ws-picker-hint {
+  margin: 0 0 14px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--faint);
+}
+
+.ws-picker-label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 11px;
+  letter-spacing: 0.3px;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+
+.ws-picker-row {
+  display: flex;
+  gap: 8px;
+}
+
+.ws-picker-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.ws-picker-error {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--danger, #d9534f);
+  word-break: break-all;
+}
+
+.ws-picker-recent {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+  max-height: 220px;
+  overflow: auto;
+}
+
+.ws-recent-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: none;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.ws-recent-item:hover {
+  border-color: var(--line);
+  background: var(--hover, rgba(127, 127, 127, 0.08));
+}
+
+.ws-recent-name {
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.ws-recent-path {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
 }
 
 .tree-search input {
