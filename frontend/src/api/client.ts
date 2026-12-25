@@ -7,7 +7,9 @@ import type {
   FsTree,
   HarnessEvent,
   ModelInfo,
+  PlanItem,
   Session,
+  TraceInfo,
   WorkspaceInfo,
 } from "../types";
 import { getServerUrl } from "../config";
@@ -308,6 +310,31 @@ export async function deleteSkill(id: string): Promise<{ ok: boolean }> {
   return json(`/api/skills/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
+// ── 用户偏好：data/harness.md，设置页直接编辑 ─────────────────────────
+
+export interface PreferencesView {
+  body: string;
+  default: string;
+  chars: number;
+  is_default: boolean;
+  path: string;
+  max_chars: number;
+  /** 工作区根的项目规则 AGENTS.md：只读展示，由用户自己在仓库里新建 */
+  agents: { path: string; exists: boolean; chars: number; max_chars: number };
+}
+
+export async function fetchPreferences(): Promise<PreferencesView> {
+  return json("/api/preferences");
+}
+
+export async function savePreferences(input: { body: string }): Promise<PreferencesView> {
+  return json("/api/preferences", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
 export async function fetchSessions(): Promise<{ sessions: Session[] }> {
   return json("/api/sessions");
 }
@@ -326,7 +353,17 @@ export async function deleteSession(id: string): Promise<void> {
 
 export async function fetchMessages(
   id: string,
-): Promise<{ session_id: string; messages: { role: string; content: string; reasoning: string }[] }> {
+): Promise<{
+  session_id: string;
+  messages: {
+    role: string;
+    content: string;
+    reasoning: string;
+    trace?: TraceInfo | null;
+    /** 服务端从 SQLite 读出的任务清单，没有就是 null */
+    plan?: PlanItem[] | null;
+  }[];
+}> {
   return json(`/api/sessions/${encodeURIComponent(id)}/messages`);
 }
 
