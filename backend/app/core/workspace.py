@@ -9,10 +9,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
 from .config import REPO_ROOT
+
+# 切换过的工作区要跨重启记住，否则每次启动都退回仓库根
+STATE_FILE = REPO_ROOT / "data" / "workspace.json"
+RECENT_MAX = 6
 
 # 不扫、不读的目录：体积大且对模型没用，扫一遍能把界面卡死
 DENY_DIRS = {
@@ -33,6 +38,21 @@ DENY_NAMES = {".env", ".env.local", "harness.db"}
 MAX_READ_BYTES = 200_000
 
 
+def _load_state() -> dict:
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_state(state: dict) -> None:
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def root() -> Path:
     """工作区根目录（每次读环境变量，方便不重启就改）。"""
     raw = (os.environ.get("HARNESS_WORKSPACE") or "").strip()
@@ -43,6 +63,34 @@ def root() -> Path:
     except OSError:
         return REPO_ROOT
     return candidate if candidate.is_dir() else REPO_ROOT
+
+
+def recent() -> list[str]:
+    """最近切换过的工作区（新的在前），给前端「切换」弹窗做快捷入口。"""
+    items = _load_state().get("recent") or []
+    return [str(p) for p in items if isinstance(p, str)]
+
+
+def load_state() -> None:
+    """启动时把上次选的工作区恢复到环境变量里（显式设过 HARNESS_WORKSPACE 的以它为准）。"""
+    if (os.environ.get("HARNESS_WORKSPACE") or "").strip():
+        return
+    saved = str(_load_state().get("root") or "").strip()
+    if saved and Path(saved).is_dir():
+        os.environ["HARNESS_WORKSPACE"] = saved
+
+
+def set_root(raw: str) -> Path:
+    """切换工作区：校验目录存在后写进环境变量并落盘，工具与文件接口下一跳就生效。"""
+    candidate = Path((raw or "").strip()).expanduser()
+    if not candidate.is_dir():
+        raise ValueError(f"目录不存在：{raw}")
+    candidate = candidate.resolve()
+    os.environ["HARNESS_WORKSPACE"] = str(candidate)
+    state = _load_state()
+    items = [str(candidate)] + [p for p in state.get("recent") or [] if str(p) != str(candidate)]
+    _save_state({"root": str(candidate), "recent": items[:RECENT_MAX]})
+    return candidate
 
 
 def resolve_in_root(raw: str) -> Path:
