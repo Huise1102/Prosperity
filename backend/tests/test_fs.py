@@ -23,6 +23,32 @@ def test_info_points_at_repo_root(client):
     assert ".venv" in body["deny_dirs"]
 
 
+def test_switch_workspace_changes_root_and_keeps_recent(client, tmp_path):
+    """切换工作区：root 跟着变、工具与文件树立刻生效，最近列表记住来过的目录。"""
+    target = tmp_path / "another-repo"
+    target.mkdir()
+    (target / "hello.py").write_text("print(1)\n", encoding="utf-8")
+    original = client.get("/api/fs/info").json()["root"]
+
+    body = client.post("/api/fs/workspace", json={"path": str(target)}).json()
+    assert Path(body["root"]) == target.resolve()
+    assert str(target.resolve()) in body["recent"]
+    # 文件树读到的是新工作区的文件
+    names = [e["name"] for e in client.get("/api/fs/tree").json()["entries"]]
+    assert "hello.py" in names
+
+    # 切回去，避免影响同模块其他用例
+    client.post("/api/fs/workspace", json={"path": original})
+    assert Path(client.get("/api/fs/info").json()["root"]) == Path(original)
+
+
+def test_switch_workspace_rejects_missing_dir(client):
+    bad = client.post("/api/fs/workspace", json={"path": "Z:/definitely/not/here"})
+    assert bad.status_code == 400
+    assert "不存在" in bad.json()["detail"]
+    assert client.post("/api/fs/workspace", json={}).status_code == 400
+
+
 def test_tree_lists_root_and_hides_deny(client):
     body = client.get("/api/fs/tree").json()
     names = [e["name"] for e in body["entries"]]
