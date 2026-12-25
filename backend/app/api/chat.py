@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import uuid
+from datetime import datetime
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException
@@ -14,7 +15,12 @@ from pydantic import BaseModel, Field
 
 from ..agent import approvals, compact, mentions, preferences, skills, tools
 from ..agent.context import messages_tokens
-from ..agent.loop import run_turn
+from ..agent.loop import (
+    EDIT_INTENT_WORDS,
+    REALTIME_WORDS,
+    asks_clarification,
+    run_turn,
+)
 from ..agent.trace import Trace, clip
 from ..core.config import ConfigError, load_settings
 from ..core.events import (
@@ -58,6 +64,57 @@ def _markdown_size_notice(text: str, history: list[dict]) -> str:
         return ""
     recent = [text] + [m.get("content") or "" for m in history[-6:]]
     return MD_SIZE_NOTICE if any(MD_PATH_RE.search(t) for t in recent) else ""
+
+
+# 追问句之后，用户只补了个参数（「苏州」「明天」）时，弱模型会再问一遍
+# 「请提供具体的天气需求」——它没有把短补充接回上一轮的问题。
+_FOLLOWUP_MAX = 12
+_QUESTION_WORDS = ("怎么样", "如何", "多少", "什么", "为什么", "几点", "吗", "?", "？")
+
+
+def _followup_merge(text: str, history: list[dict]) -> str:
+    """上一轮在追问、这一轮只补了个短参数 → 返回补全后的完整问题，否则返回空串。
+
+    只提示「这是补参数」不够：实测弱模型会把「苏州」当成新问题，回一段城市介绍。
+    所以这里直接把上一轮的 user 原文和这句拼成完整问题，作为本轮真正的用户输入。
+    """
+    text = text.strip()
+    if not text or len(text) > _FOLLOWUP_MAX:
+        return ""
+    if any(w in text for w in _QUESTION_WORDS):
+        return ""
+    last = ""
+    merged = ""
+    for msg in reversed(history):
+        if msg["role"] == "assistant" and not last:
+            last = msg["content"] or ""
+        elif msg["role"] == "user" and last:
+            merged = f"{msg['content']} {text}".strip()
+            break
+    if not last or not merged or not asks_clarification(last):
+        return ""
+    return merged
+
+
+def _followup_notice(text: str, merged: str) -> str:
+    """配合 `_followup_merge`：说明这轮的用户输入已被补全，别再解释或反问。"""
+    return (
+        "【承接提示】用户上一句只补充了参数，本轮输入已与上一轮的问题合并："
+        f"「{clip(merged, 160)}」（用户原话：「{clip(text, 40)}」）。\n"
+        "直接回答这个合并后的问题，缺时效信息就 search；"
+        "不要解释这个词本身，不要再要求补充信息，也不要反问。"
+    )
+
+
+def _now_notice() -> str:
+    """真实时间：模型训练数据里的日期会过期，不注入就会编出几年前的「今天」。"""
+    now = datetime.now()
+    week = "一二三四五六日"[now.weekday()]
+    return (
+        f"【当前时间】{now:%Y-%m-%d} {now:%H:%M}（星期{week}，Asia/Shanghai）。\n"
+        "涉及「今天 / 现在 / 最新」时以此为准，不要使用训练数据里的日期；"
+        "需要精确到秒再用 now 工具。"
+    )
 
 
 class ChatRequest(BaseModel):
@@ -116,9 +173,26 @@ async def chat(req: ChatRequest) -> StreamingResponse:
     pref_block, pref_sources = preferences.build()
     if pref_block:
         messages.append(ChatMessage(role="system", content=pref_block))
+    # 没开工具的模型也要能在 Trace 里看到这一步，所以先占位
+    md_notice = ""
     # 开了工具的模型，注入「联网核实」铁律：实时信息必须查、追问也要重新核实，
     # 避免模型用训练记忆或上轮旧结论编造（尤其天气/新闻/股价这类时效性内容）。
     if cfg.tools:
+        # 澄清铁律放最前：实测弱模型遇到「天气怎么样」这类缺参数的问题，会直接 search，
+        # 然后把搜索引擎按 IP 定位的默认城市当成用户所在地，给出一个用户没问过的城市的数据。
+        messages.append(
+            ChatMessage(
+                role="system",
+                content=(
+                    "【澄清铁律】缺必要信息就先问，不要让工具替你猜：\n"
+                    "1. 问天气/气温却没给地点 → 先问城市或地区，禁止调用 search / fetch；"
+                    "更不许把检索结果里的默认城市当成用户所在地。\n"
+                    "2. 用户消息里已经出现地名（哪怕只是简称，如「宿迁」「赤坎」）就算给了地点，"
+                    "直接查，不要再反问。\n"
+                    "3. 「给我结果」「那个文件」这类指代不明，先问清指哪一个。"
+                ),
+            )
+        )
         messages.append(
             ChatMessage(
                 role="system",
@@ -126,6 +200,7 @@ async def chat(req: ChatRequest) -> StreamingResponse:
                     "【联网铁律】天气、新闻、股价、最新数据等时效信息，必须 search 后再 fetch "
                     "读正文，禁止凭记忆或猜测编造；追问时关键参数变了就重新核实，"
                     "数据要和用户问的城市、时间严格对齐；"
+                    "缺地点时先按澄清铁律追问，拿到地点再查；"
                     "多任务并行先接最近一个未完成的任务，「给我结果」这类指代不明先反问。"
                 ),
             )
@@ -211,7 +286,16 @@ async def chat(req: ChatRequest) -> StreamingResponse:
         messages.append(ChatMessage(role="system", content=skill_block))
     if context_block:
         messages.append(ChatMessage(role="system", content=context_block))
-    messages.append(ChatMessage(role="user", content=req.input))
+    # 这两段贴着用户输入放：内容是每轮都会变的（时间精确到分、承接提示依赖上一轮），
+    # 放到前面会把它们之后的整段前缀缓存全部打掉。
+    merged = _followup_merge(req.input, history)
+    user_text = req.input
+    if merged:
+        # 短补充（「苏州」）被补成完整问题后送给模型；落库与前端显示的仍是用户原话
+        messages.append(ChatMessage(role="system", content=_followup_notice(req.input, merged)))
+        user_text = merged
+    messages.append(ChatMessage(role="system", content=_now_notice()))
+    messages.append(ChatMessage(role="user", content=user_text))
 
     run_id = f"r_{uuid.uuid4().hex[:10]}"
     cancel = asyncio.Event()
@@ -219,6 +303,18 @@ async def chat(req: ChatRequest) -> StreamingResponse:
 
     # 执行轨迹：先记下本轮上下文装配的结果，后续由 loop 往同一个对象里追加节点
     trace = Trace(run_id=run_id, session_id=session_id, message=req.input, model=cfg.model)
+    # 一次请求的真实链路拆成独立节点：会话准备 → 上下文装配 → 意图判定 →（模型/工具轮）→ 收尾。
+    # 拆细不是凑步数，每一步都对应下面真实的代码动作，出问题时能直接定位到哪一步。
+    trace.add(
+        "session",
+        input={"session_id": session_id, "model": cfg.id, "permission": req.permission},
+        output={
+            "history": len(history),
+            "summary": bool(summary_text),
+            "compacted": bool(new_upto),
+            "plan": len(last_plan or []),
+        },
+    )
     trace.add(
         "context",
         input={
@@ -234,6 +330,17 @@ async def chat(req: ChatRequest) -> StreamingResponse:
             "messages": len(messages),
             "system_chars": sum(len(m.content) for m in messages if m.role == "system"),
             "tokens": messages_tokens(messages),
+        },
+    )
+    trace.add(
+        "intent",
+        input={"text": clip(req.input, 80)},
+        output={
+            "realtime": any(w in req.input for w in REALTIME_WORDS),
+            "edit": any(w in req.input for w in EDIT_INTENT_WORDS),
+            "followup": bool(merged),
+            "md_notice": bool(md_notice),
+            "skills": req.skills,
         },
     )
 
