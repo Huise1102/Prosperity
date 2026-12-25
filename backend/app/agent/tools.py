@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import fnmatch
 import html as _html
 import json
 import math
@@ -23,29 +24,46 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterator
 from urllib.parse import quote
 
 import httpx
 
 from ..core import workspace
 from ..core.events import Approval
-from . import approvals, changes
+from . import approvals, allowlist, changes, skills
 
 MAX_OUTPUT = 4000          # 单个工具结果进上下文的硬上限
 TOOL_TIMEOUT = 12.0        # 单个工具执行上限
+# 检索类工具的返回量：它们的结果会跟着后续每一轮重发，宁少勿多
+GLOB_MAX_FILES = 200
+GREP_MAX_HITS = 80
+GREP_MAX_BYTES = 512_000   # 跳过超大文件（压缩产物、数据文件）
 # 路径规则统一在 core/workspace.py，HTTP 文件接口用的是同一套
 MAX_READ_BYTES = workspace.MAX_READ_BYTES
+# 一次 read_file 最多读几个文件：再多就是变相把整个仓库塞进上下文
+BATCH_READ_MAX = 8
+# 批量读时单个文件的配额：总量有 4000 字上限，不配额的话第二个文件会被整体截掉
+BATCH_ITEM_CHARS = 1800
 
 Handler = Callable[[dict[str, Any]], Awaitable[str]]
 
 # 会改动机器状态的工具：只读权限下既不暴露也不执行
 WRITE_TOOLS = {"write_file", "edit_file", "run_shell"}
+# MCP 工具来自第三方 server，能力未知：只读档下同样不暴露、不执行，工作区档下每次调用都走审批
+MCP_PREFIX = "mcp__"
 SHELL_TIMEOUT = 30.0
 PERMISSIONS = ("readonly", "workspace", "full")
 
-# 一次 run 的上下文（session / run / 权限 / 本次产生的改动），由 loop 设置
+# 一次 run 的上下文（session / run / 权限 / 本次产生的改动 / 任务清单），由 loop 设置
 _CTX: ContextVar[dict[str, Any]] = ContextVar("tool_ctx", default={})
+# search 在天气意图下代抓正文时，输出里会带这个标记，loop 据此认定「已取证」
+EMBEDDED_FETCH_MARK = "已代为抓取"
+# 任务清单：状态与渲染标记都在这里，前端只认这三种状态
+PLAN_STATUS = ("pending", "in_progress", "completed")
+PLAN_MAX_ITEMS = 20
+PLAN_CONTENT_MAX = 200
+PLAN_MARK = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
 
 
 class Denied(Exception):
@@ -114,13 +132,17 @@ def tool(name: str, description: str, parameters: dict[str, Any]):
 
 
 def schemas(permission_level: str | None = None) -> list[dict[str, Any]]:
-    """给上游的工具清单。只读权限下不出现写工具。"""
+    """给上游的工具清单。只读权限下不出现写工具与 MCP 工具；没启用技能时不出现 load_skill。"""
     level = permission_level or permission()
-    return [
-        t.schema()
-        for t in _REGISTRY.values()
-        if level != "readonly" or t.name not in WRITE_TOOLS
-    ]
+    skill_ids = _CTX.get().get("skills") or []
+    out: list[dict[str, Any]] = []
+    for t in _REGISTRY.values():
+        if level == "readonly" and (t.name in WRITE_TOOLS or t.name.startswith(MCP_PREFIX)):
+            continue
+        if t.name == "load_skill" and not skill_ids:
+            continue
+        out.append(t.schema())
+    return out
 
 
 def names() -> list[str]:
@@ -139,6 +161,11 @@ async def call(name: str, args_json: str) -> tuple[bool, str]:
     """执行工具，永不抛异常：返回 (ok, 文本)。"""
     if name in WRITE_TOOLS and permission() == "readonly":
         return False, f"当前权限是「只读」，{name} 不可用。要改文件请先在 设置 → 通用 → 权限 里放开。"
+    if name.startswith(MCP_PREFIX) and permission() == "readonly":
+        return False, (
+            f"当前权限是「只读」，MCP 工具 {name} 会执行外部 server 的副作用操作，不执行。"
+            "要调用请先在 设置 → 通用 → 权限 里改为「工作区内修改」。"
+        )
 
     t = _REGISTRY.get(name)
     if t is None:
@@ -153,10 +180,13 @@ async def call(name: str, args_json: str) -> tuple[bool, str]:
         return False, "参数必须是 JSON 对象，例如 {\"expr\": \"1+1\"}"
 
     # 审批可能要等几分钟，这段时间不能算进 12s 的工具超时里
-    budget = TOOL_TIMEOUT + (approvals.TIMEOUT if (name in WRITE_TOOLS and _needs_approval()) else 0)
+    gated = name in WRITE_TOOLS or name.startswith(MCP_PREFIX)
+    budget = TOOL_TIMEOUT + (approvals.TIMEOUT if (gated and _needs_approval()) else 0)
     if name == "run_shell":
         budget += SHELL_TIMEOUT
     try:
+        if name.startswith(MCP_PREFIX):
+            await _mcp_gate(name, args)
         out = await asyncio.wait_for(t.handler(args), timeout=budget)
     except Denied as exc:
         return False, str(exc)
@@ -179,7 +209,7 @@ async def call(name: str, args_json: str) -> tuple[bool, str]:
 
 @tool(
     "now",
-    "获取当前本地时间（含时区与星期）。问“今天几号/现在几点/距离某天多久”时用它，不要猜。",
+    "获取当前本地时间（含时区、星期）。问今天几号/几点/距某天多久时用它。",
     {"type": "object", "properties": {}, "required": []},
 )
 async def _now(_: dict[str, Any]) -> str:
@@ -237,8 +267,7 @@ def _eval_node(node: ast.AST) -> Any:
 
 @tool(
     "calc",
-    "计算纯算术表达式，支持 + - * / // % ** 与 abs/round/min/max/sqrt/log/floor/ceil。"
-    "只算数字，不能带变量或单位；需要单位换算请自己先统一单位。",
+    "计算纯算术表达式（+ - * / // % **、abs/round/sqrt/log 等），只算数字，不能带变量或单位。",
     {
         "type": "object",
         "properties": {
@@ -271,7 +300,7 @@ def _safe_path(raw: str) -> Path:
 
 @tool(
     "list_dir",
-    "列出工作区内某个目录的直接子项（目录带 / 结尾，文件带字节数）。不传 path 则列工作区根。",
+    "列出工作目录下某一层的直接子项。不传 path 则列工作区根。",
     {
         "type": "object",
         "properties": {
@@ -304,21 +333,162 @@ async def _list_dir(args: dict[str, Any]) -> str:
     return "\n".join([head, *[f"- {r}" for r in rows]]) if rows else f"{head}（空）"
 
 
+def _iter_workspace_files(base: Path) -> Iterator[Path]:
+    """遍历工作区文件，整枝跳过被禁止的目录（.git / node_modules / .venv …）。
+
+    不能用 Path.rglob：它没法剪枝，走到 node_modules 里会直接把 12s 超时耗光。
+    """
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = sorted(d for d in dirnames if not workspace.is_blocked(d))
+        for name in sorted(filenames):
+            yield Path(dirpath) / name
+
+
+def _glob_regex(pattern: str) -> re.Pattern[str]:
+    """把 glob 转成正则：`**` 递归、`*` 不跨目录、`?` 单字符。"""
+    parts = [p for p in pattern.replace("\\", "/").split("/") if p not in ("", ".")]
+    rx: list[str] = []
+    for i, part in enumerate(parts):
+        last = i == len(parts) - 1
+        if part == "**":
+            rx.append("(?:.*/)?")
+            continue
+        seg = re.escape(part).replace(r"\*", "[^/]*").replace(r"\?", "[^/]")
+        rx.append(seg if last else seg + "/")
+    return re.compile("^" + "".join(rx) + "$")
+
+
 @tool(
-    "read_file",
-    "读取工作区内的文本文件（UTF-8，最多 200KB）。用于看代码、配置、文档；不要用它读二进制。",
+    "glob",
+    "按文件名/路径模式找工作区里的文件，支持 ** 递归，如 **/*.py、frontend/src/**/*.tsx。",
     {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "相对工作区根的路径，如 README.md"}
+            "pattern": {"type": "string", "description": "glob 模式，如 **/*.md"},
+            "path": {"type": "string", "description": "搜索起点（相对工作区根），默认根目录"},
         },
-        "required": ["path"],
+        "required": ["pattern"],
+    },
+)
+async def _glob(args: dict[str, Any]) -> str:
+    pattern = str(args.get("pattern") or "").strip()
+    if not pattern:
+        raise ValueError("缺少 pattern")
+    base = _safe_path(str(args.get("path") or ""))
+    if not base.is_dir():
+        raise NotADirectoryError(f"不是目录：{workspace.display(base)}")
+
+    regex = _glob_regex(pattern)
+    hits: list[str] = []
+    for path in _iter_workspace_files(base):
+        if not regex.match(workspace.display(path)):
+            continue
+        hits.append(workspace.display(path))
+        if len(hits) >= GLOB_MAX_FILES:
+            hits.append(f"…（超过 {GLOB_MAX_FILES} 个，已截断，请缩小 pattern 或指定 path）")
+            break
+    if not hits:
+        return f"没有匹配「{pattern}」的文件。"
+    return f"匹配「{pattern}」的文件（{len(hits)}）：\n" + "\n".join(f"- {h}" for h in hits)
+
+
+@tool(
+    "grep",
+    "在工作区文本文件里按正则搜内容，返回「文件:行号: 内容」。定位代码时先用它，不要盲目读文件。",
+    {
+        "type": "object",
+        "properties": {
+            "pattern": {"type": "string", "description": "正则表达式，如 def _fetch|class .*Tool"},
+            "path": {"type": "string", "description": "搜索起点（相对工作区根），默认根目录"},
+            "glob": {"type": "string", "description": "只搜匹配该模式的文件，如 *.py"},
+            "ignore_case": {"type": "boolean", "description": "是否忽略大小写，默认 false"},
+        },
+        "required": ["pattern"],
+    },
+)
+async def _grep(args: dict[str, Any]) -> str:
+    pattern = str(args.get("pattern") or "").strip()
+    if not pattern:
+        raise ValueError("缺少 pattern")
+    base = _safe_path(str(args.get("path") or ""))
+    if not base.is_dir():
+        raise NotADirectoryError(f"不是目录：{workspace.display(base)}")
+    file_glob = str(args.get("glob") or "*").strip() or "*"
+    flags = re.IGNORECASE if args.get("ignore_case") else 0
+    try:
+        regex = re.compile(pattern, flags)
+    except re.error as exc:
+        raise ValueError(f"正则不合法：{exc}") from None
+
+    hits: list[str] = []
+    scanned = 0
+    for path in _iter_workspace_files(base):
+        if not fnmatch.fnmatch(path.name, file_glob):
+            continue
+        try:
+            if path.stat().st_size > GREP_MAX_BYTES:
+                continue
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        scanned += 1
+        for no, line in enumerate(text.splitlines(), 1):
+            if not regex.search(line):
+                continue
+            hits.append(f"{workspace.display(path)}:{no}: {line.strip()[:200]}")
+            if len(hits) >= GREP_MAX_HITS:
+                hits.append(f"…（超过 {GREP_MAX_HITS} 条命中，已截断，请缩小 pattern 或加 glob）")
+                return f"「{pattern}」命中（已截断）：\n" + "\n".join(hits)
+    if not hits:
+        return f"在 {scanned} 个文件里没有匹配「{pattern}」的内容。"
+    return f"「{pattern}」命中（{len(hits)}）：\n" + "\n".join(hits)
+
+
+@tool(
+    "read_file",
+    "读取工作区内的文本文件（UTF-8，≤200KB）。一次读多个文件用 paths（最多 8 个），比分多次调用省一轮。",
+    {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "相对工作区根的路径，如 README.md"},
+            "paths": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "一次读多个文件（最多 8 个），每个文件的结果单独成段",
+            },
+        },
+        "required": [],
     },
 )
 async def _read_file(args: dict[str, Any]) -> str:
+    raw_paths = args.get("paths")
+    if isinstance(raw_paths, list) and raw_paths:
+        if len(raw_paths) > BATCH_READ_MAX:
+            raise ValueError(f"一次最多读 {BATCH_READ_MAX} 个文件，多了就分批")
+        blocks: list[str] = []
+        for item in raw_paths:
+            name = str(item or "").strip()
+            if not name:
+                continue
+            try:
+                body = _read_one(name)
+                if len(body) > BATCH_ITEM_CHARS:
+                    body = body[:BATCH_ITEM_CHARS] + "\n…（该文件按批读上限截断）"
+                blocks.append(body)
+            except (ValueError, OSError) as exc:
+                blocks.append(f"### {name}\n读取失败：{exc}")
+        if not blocks:
+            raise ValueError("paths 里没有有效路径")
+        return "\n\n".join(blocks)
+
     raw = str(args.get("path") or "").strip()
     if not raw:
-        raise ValueError("缺少 path")
+        raise ValueError("缺少 path（或改用 paths 一次读多个）")
+    return _read_one(raw)
+
+
+def _read_one(raw: str) -> str:
+    """读单个文件，返回「路径（N 行）: 正文」；大小与路径规则统一在这里。"""
     target = _safe_path(raw)
     if not target.is_file():
         raise FileNotFoundError(f"不是文件：{raw}")
@@ -403,7 +573,28 @@ async def _gate_write(tool: str, path: str, before: str, after: str) -> None:
     )
 
 
+async def _mcp_gate(name: str, args: dict[str, Any]) -> None:
+    """MCP 工具来自第三方 server，能力未知：工作区内修改档下每次调用都问一次。
+
+    没有文件路径可展示，参数本身就是最像「改动预览」的东西。
+    """
+    if not _needs_approval():
+        return
+    # 白名单里声明过的 MCP 工具免逐次确认（只认精确名或正则，不支持前缀）
+    if allowlist.tool_allowed(name):
+        return
+    await _gate(
+        tool=name,
+        path="mcp",
+        summary=f"调用 MCP 工具 {name}",
+        diff=json.dumps(args, ensure_ascii=False, indent=2),
+    )
+
+
 async def _gate_shell(command: str, cwd: str) -> None:
+    # 白名单命中就放行：测试、类型检查、只读查询这类命令每次弹审批，只会让人无脑点同意
+    if allowlist.matches(command):
+        return
     await _gate(
         tool="run_shell",
         path=cwd,
@@ -489,7 +680,7 @@ def _fmt_heads(heads: dict[int, int]) -> str:
 
 @tool(
     "write_file",
-    "新建或整份覆盖工作区里的文本文件。只是改局部几行时优先用 edit_file，避免把别的内容冲掉。",
+    "新建或整份覆盖文本文件；只改局部几行请用 edit_file。",
     {
         "type": "object",
         "properties": {
@@ -559,8 +750,7 @@ async def _write_file(args: dict[str, Any]) -> str:
 
 @tool(
     "edit_file",
-    "把文件里一段完全一致的文本换成新内容（str_replace）。old 必须在文件中唯一命中，"
-    "否则会报错——这样才不会改错地方。改之前建议先 read_file 看到原文。",
+    "把文件里一段唯一命中的原文替换成新内容（str_replace）；改前先 read_file。",
     {
         "type": "object",
         "properties": {
@@ -653,8 +843,7 @@ def _kill_tree(pid: int) -> None:
 
 @tool(
     "run_shell",
-    "在工作区里执行一条 shell 命令并拿到输出（stdout+stderr 合并，最多 30 秒）。"
-    "适合装依赖、跑测试、看 git 状态；不要用它改文件内容（用 write_file/edit_file，能留下 diff）。",
+    "在工作区执行一条命令并返回输出（stdout+stderr，≤30s）。改文件请用 write_file/edit_file。",
     {
         "type": "object",
         "properties": {
@@ -696,10 +885,110 @@ async def _run_shell(args: dict[str, Any]) -> str:
     return f"$ {command}\n(exit={code}, cwd={workspace.display(cwd)})\n{body}"
 
 
+# ── 任务清单 ────────────────────────────────────────────────
+
+def current_plan() -> list[dict[str, str]]:
+    """当前任务清单（loop 每轮拿来注入提醒；没调过 todo_write 就是空）。"""
+    return [dict(x) for x in (_CTX.get().get("plan") or [])]
+
+
+def render_plan(items: list[dict[str, str]]) -> str:
+    done = sum(1 for i in items if i.get("status") == "completed")
+    body = "\n".join(
+        f"{PLAN_MARK.get(i.get('status', ''), '[ ]')} {i.get('content', '')}" for i in items
+    )
+    return f"任务清单（{done}/{len(items)} 完成）：\n{body}"
+
+
+@tool(
+    "todo_write",
+    "维护当前任务清单：传完整列表（覆盖式），逐项标 pending / in_progress / completed。"
+    "多步骤任务开头先列 3-6 项，做完一项就更新一次；一次性小改动不要用它。",
+    {
+        "type": "object",
+        "properties": {
+            "items": {
+                "type": "array",
+                "description": "完整任务清单，按执行顺序排列",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "content": {"type": "string", "description": "一件事，一句话说清"},
+                        "status": {
+                            "type": "string",
+                            "enum": list(PLAN_STATUS),
+                            "description": "默认 pending",
+                        },
+                    },
+                    "required": ["content"],
+                },
+            }
+        },
+        "required": ["items"],
+    },
+)
+async def _todo_write(args: dict[str, Any]) -> str:
+    raw_items = args.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        raise ValueError("items 必须是非空数组")
+    if len(raw_items) > PLAN_MAX_ITEMS:
+        raise ValueError(f"清单最多 {PLAN_MAX_ITEMS} 项，多了就拆成两阶段")
+
+    items: list[dict[str, str]] = []
+    for raw in raw_items:
+        if not isinstance(raw, dict):
+            raise ValueError("每一项必须是 {content, status} 对象")
+        content = str(raw.get("content") or "").strip()
+        if not content:
+            raise ValueError("content 不能为空")
+        if len(content) > PLAN_CONTENT_MAX:
+            raise ValueError(f"单条内容不能超过 {PLAN_CONTENT_MAX} 字符")
+        status = str(raw.get("status") or "pending").strip()
+        if status not in PLAN_STATUS:
+            raise ValueError(f"status 只能是 {'/'.join(PLAN_STATUS)}，收到 {status!r}")
+        items.append({"content": content, "status": status})
+
+    bucket = _CTX.get().get("plan")
+    if bucket is not None:
+        bucket.clear()
+        bucket.extend(items)
+    return render_plan(items)
+
+
+# ── 技能按需加载 ────────────────────────────────────────────
+
+@tool(
+    "load_skill",
+    "读取一条已启用技能的完整规范；任务与菜单里某条相关时先调它再照做。",
+    {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string", "description": "技能 id，例如 code-review"}
+        },
+        "required": ["id"],
+    },
+)
+async def _load_skill(args: dict[str, Any]) -> str:
+    skill_id = str(args.get("id") or "").strip()
+    if not skill_id:
+        raise ValueError("缺少 id")
+    enabled = [str(x) for x in (_CTX.get().get("skills") or [])]
+    if skill_id not in enabled:
+        raise ValueError(
+            f"技能 {skill_id} 未启用，本会话可用：{', '.join(enabled) or '（无）'}"
+        )
+    skill = skills.get_skill(skill_id)
+    if not skill:
+        raise ValueError(f"技能文件不存在：{skill_id}")
+    return f"### {skill['name']}（{skill['id']}）\n{skill['body']}"
+
+
 # ── 联网搜索 ────────────────────────────────────────────────
 
 SEARCH_TIMEOUT = 20.0
 SEARCH_MAX_RESULTS = 6
+SEARCH_MAX_CHARS = 1200        # 结果进上下文的硬上限：它会跟着后续每一轮重发
+WEATHER_BODY_CHARS = 700       # 天气意图代抓正文的长度：够覆盖今天/明天两天的数据
 
 _SEARCH_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -798,14 +1087,12 @@ async def _tavily(query: str, n: int) -> list[dict[str, str]]:
 
 @tool(
     "search",
-    "联网搜索，返回标题、链接与摘要。查实时信息、新闻、事实、资料时用它；"
-    "本地已有知识且不确定时效时才需要。query 用精炼的实体关键词（如「苏州天气预报」），"
-    "不要带「今天/现在/帮我查」等口语词。",
+    "联网搜索，返回标题、链接与摘要。时效信息（天气/新闻/价格）先用它；query 用精炼实体词。",
     {
         "type": "object",
         "properties": {
             "query": {"type": "string", "description": "搜索关键词，用精炼实体词，如「苏州天气预报」「React 18 新特性」"},
-            "n": {"type": "integer", "description": "期望结果数（1-8），默认 5"},
+            "n": {"type": "integer", "description": "结果数（1-8），默认 3"},
         },
         "required": ["query"],
     },
@@ -816,7 +1103,7 @@ async def _search(args: dict[str, Any]) -> str:
         raise ValueError("缺少 query")
     if len(query) > 300:
         raise ValueError("搜索词过长（>300 字符）")
-    n = int(args.get("n") or 5)
+    n = int(args.get("n") or 3)
     n = max(1, min(n, 8))
 
     # 归一化：去掉「今天/现在/帮我」等口语词，让关键词更紧实、更好命中
@@ -842,6 +1129,25 @@ async def _search(args: dict[str, Any]) -> str:
         return f"搜索「{query}」没有结果（{detail}）。"
 
     lines = [f"「{query}」的搜索结果（{len(results)} 条）："]
+    # 天气意图：中国天气网偶发 DNS 抖动，顺手补一条 tianqi.com 的备选链接。
+    # 模型 fetch 首选页面失败时，直接换这条抓，不用重新想检索词。
+    # 放在结果前面：结果过长会被工具层截断，备选源放尾部等于没写。
+    weather = _is_weather_query(query)
+    backup: list[dict[str, str]] = []
+    if weather:
+        backup = await _weather_backup(normalized or query)
+        if backup:
+            lines.append("天气备选源（首选页面抓不到时，改抓这条）：")
+            for r in backup:
+                lines.append(f"- {r['title'].strip() or r['url']}\n   {r['url'].strip()}")
+
+    # 天气意图直接代抓首选页正文：省掉「search → 强制 fetch」那一整轮请求，
+    # 也让实时取证闸不再追加纠正轮（正文已经在手里了）。
+    body = await _weather_body(results, backup) if weather else ""
+    if body:
+        lines.append(f"以下正文{EMBEDDED_FETCH_MARK}，可直接据此回答，不必再调 fetch：")
+        lines.append(body)
+
     for i, r in enumerate(results, 1):
         title = r["title"].strip() or "（无标题）"
         url = r["url"].strip()
@@ -850,15 +1156,85 @@ async def _search(args: dict[str, Any]) -> str:
         if url:
             line += f"\n   {url}"
         if snippet:
-            line += f"\n   {snippet[:300]}"
+            line += f"\n   {snippet[:160]}"
         lines.append(line)
-    return "\n".join(lines)
+
+    out = "\n".join(lines)
+    # 工具输出会跟着后面每一轮重发，掐住总量比事后掩码便宜
+    if len(out) > SEARCH_MAX_CHARS:
+        out = out[:SEARCH_MAX_CHARS] + "\n…（结果过长，已截断）"
+    return out
+
+
+async def _weather_body(results: list[dict[str, str]], backup: list[dict[str, str]]) -> str:
+    """天气检索时顺手抓一个权威页的正文，失败就返回空串（不影响搜索结果）。"""
+    candidates: list[str] = [r["url"].strip() for r in backup[:1]]
+    candidates += [
+        r["url"].strip()
+        for r in results
+        if "weather.com.cn" in r.get("url", "") or "tianqi.com" in r.get("url", "")
+    ]
+    candidates += [r["url"].strip() for r in results[:1]]
+    for url in dict.fromkeys(candidates):     # 去重且保序
+        if not url.startswith(("http://", "https://")):
+            continue
+        try:
+            text = await _fetch_url(url)
+        except (httpx.HTTPError, ValueError):
+            continue
+        if text and "无法抓取正文" not in text:
+            return f"（来源：{url}）\n{_weather_text_slice(text)}"
+    return ""
+
+
+def _weather_text_slice(text: str) -> str:
+    """天气页正文前面全是导航/城市列表，从真正的数据段开始截，才不会被噪音吃掉额度。"""
+    for marker in ("当前位置", "湿度", "℃"):
+        idx = text.find(marker)
+        if idx > 40:
+            return text[max(0, idx - 40):][:WEATHER_BODY_CHARS]
+    return text[:WEATHER_BODY_CHARS]
+
+
+def _is_weather_query(query: str) -> bool:
+    return "天气" in query or any(w in query for w in _WEATHER_INTENT_WORDS)
+
+
+async def _weather_backup(query: str) -> list[dict[str, str]]:
+    """只取 tianqi.com 的天气页；失败不影响主结果。
+
+    用去掉口语词后的城市名去搜：带「今天/怎么样」会搜到百科和新闻，
+    反而搜不出天气站（实测「宿迁今天天气怎么样」优先命中百度百科）。
+    """
+    city = _weather_city(query)
+    for q in (f"{city} 天气预报 site:tianqi.com", f"{city} 天气"):
+        try:
+            found = await _bing(q, 3)
+        except (httpx.HTTPError, ValueError):
+            continue
+        hits = [r for r in found if "tianqi.com" in r.get("url", "")][:1]
+        if hits:
+            return hits
+    return []
+
+
+_WEATHER_NOISE = ("今天", "明天", "后天", "现在", "当前", "怎么样", "如何", "多少度", "多少",
+                  "查询", "一下", "天气", "的", "呢", "吗", "？", "?")
+
+
+def _weather_city(query: str) -> str:
+    """从「宿迁今天天气怎么样」这类问句里取出城市名。"""
+    city = query
+    for word in _WEATHER_NOISE:
+        city = city.replace(word, " ")
+    city = " ".join(city.split())
+    return city or query
 
 
 # ── 网页正文抓取 ─────────────────────────────────────────────
 
 FETCH_TIMEOUT = 20.0
-FETCH_MAX_CHARS = 8000
+FETCH_MAX_CHARS = 1500
 FETCH_MAX_BYTES = 1_500_000
 
 _SCRIPT_STYLE_RE = re.compile(
@@ -916,8 +1292,33 @@ def _extract_weather(page: str, title: str) -> str | None:
     return "\n".join(lines)
 
 
+FETCH_RETRY_DELAY = 0.5
+FETCH_RETRY_HINT = (
+    "这多半是 DNS 解析或连接抖动（getaddrinfo failed 属于这一类），"
+    "不要就此回答「无法获取实时数据」：直接换 search 结果里的另一个链接再 fetch，"
+    "天气类优先换结果里列出的「天气备选源」（如 tianqi.com）"
+)
+
+
 async def _fetch_url(url: str) -> str:
-    """抓取网页正文，返回纯文本（最多 FETCH_MAX_CHARS 字符）。"""
+    """抓取网页正文，返回纯文本（最多 FETCH_MAX_CHARS 字符）。
+
+    连接级失败（DNS/连接/读超时）重试一次：实测偶发的 getaddrinfo 抖动
+    在 500ms 后重试基本就恢复了。HTTP 状态错误不重试，重试也没用。
+    """
+    try:
+        return await _fetch_once(url)
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout) as exc:
+        await asyncio.sleep(FETCH_RETRY_DELAY)
+        try:
+            return await _fetch_once(url)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout) as retry_exc:
+            raise ValueError(f"抓取 {url} 失败（已重试一次）：{retry_exc}。{FETCH_RETRY_HINT}") from None
+    except httpx.HTTPError as exc:
+        raise ValueError(f"抓取 {url} 失败：{exc}。{FETCH_RETRY_HINT}") from None
+
+
+async def _fetch_once(url: str) -> str:
     headers = {
         "User-Agent": _SEARCH_UA,
         "Accept-Language": "zh-CN,zh;q=0.9",
@@ -950,8 +1351,7 @@ async def _fetch_url(url: str) -> str:
 
 @tool(
     "fetch",
-    "抓取一个网页 URL 的正文（转成纯文本）。用于 search 拿到链接后，点进去读具体内容，"
-    "例如拿到天气站链接后用 fetch 读当天温度。只抓 http/https 文本页。",
+    "抓取网页正文（纯文本），只支持 http/https。search 拿到链接后用它读具体内容。",
     {
         "type": "object",
         "properties": {
