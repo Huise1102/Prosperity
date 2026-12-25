@@ -412,3 +412,85 @@ async def test_repeat_beyond_limit_stops_executing(monkeypatch):
     assert len(seen) == 1
     results = [ev for ev in events if ev.TYPE == "tool_result"]
     assert "已停止执行" in results[-1].content
+
+
+def test_unsupported_places_filters_generic_and_supported():
+    """地名粗筛：泛称放过、用户说过的放过，凭空出现的才拦。"""
+    assert loop._unsupported_places("赤坎区今天阴，14~18℃。", "今天天气怎么样") == ["赤坎"]
+    # 实测踩过：「今天湛江赤坎区…」整块被正则吃掉，前两字「今天」又和用户的话撞上
+    assert loop._unsupported_places(
+        "今天湛江赤坎区的天气为阴天。", "今天天气怎么样"
+    ) == ["湛江赤坎"]
+    assert loop._unsupported_places("湛江赤坎区阴。", "湛江天气怎么样") == []
+    assert loop._unsupported_places("宿迁市今天晴。", "宿迁今天天气怎么样") == []
+    assert loop._unsupported_places("园区里阴天。", "今天天气怎么样") == []
+    # 实测踩过：正则把虚词黏进地名，切出「当前苏」「于天气网的苏」两个伪地名，
+    # 用户明明说了苏州却触发地点闸，白跑一轮
+    assert loop._unsupported_places(
+        "当前苏州的天气情况如下：3℃，北风 3 级。", "苏州天气"
+    ) == []
+    assert loop._unsupported_places("以上信息来自苏州天气预报。", "苏州天气") == []
+
+
+def testasks_clarification_skips_hard_data():
+    """追问句才放过实时取证闸；已经在报数据的、或者没在问句的，不算追问。"""
+    assert loop.asks_clarification("请问你在哪个城市或地区？")
+    # 实测原话：没问号，但是标准追问
+    assert loop.asks_clarification(
+        "您需要提供具体的地点信息，例如城市或地区，以便查询天气情况。请告知您想查询的地点。"
+    )
+    assert not loop.asks_clarification("请问你在哪个城市？当地 14℃ 阴。")
+    assert not loop.asks_clarification("今天多云。")
+
+
+async def test_no_city_prompt_does_not_force_search(monkeypatch):
+    """用户没说地点：模型先追问就该直接收尾，不能被实时取证闸逼着去 search。"""
+    fake = patch(monkeypatch, FakeProvider([
+        [TextDelta("请问你在哪个城市？告诉我城市或地区我再查。"), End(reason="stop")],
+        [TextDelta("（不应该跑到这一轮）"), End(reason="stop")],
+    ]))
+
+    events = await collect(
+        make_cfg(max_steps=4), [ChatMessage(role="user", content="今天天气怎么样")]
+    )
+
+    assert len(fake.calls) == 1
+    assert "tool_call" not in kinds(events)
+    assert events[-1].reason == "stop"
+
+
+async def test_place_guard_retries_when_location_invented(monkeypatch):
+    """用户没说地点，回答却套上检索结果的默认城市 → 追加一轮纠正。
+
+    数字都在工具输出里（数字闸不会拦），只有地名是凭空来的，必须由地点闸兜住。
+    """
+    fake = patch(monkeypatch, FakeProvider([
+        [
+            ToolCall(id="c1", name="search", args='{"query": "今天天气"}'),
+            End(reason="tool_calls"),
+        ],
+        [TextDelta("湛江赤坎区今天阴，14℃ 至 18℃，湿度 74%。"), End(reason="stop")],
+        [TextDelta("请问你在哪个城市？告诉我城市我再查。"), End(reason="stop")],
+    ]))
+
+    async def fake_call(name, args):
+        return True, "已代为抓取正文：湛江赤坎 15℃ 阴 14 ~ 18℃ 湿度：74%"
+
+    monkeypatch.setattr(loop.tools, "call", fake_call)
+    trace = Trace(run_id="r", session_id="s", model="test-model")
+
+    events = await collect(
+        make_cfg(max_steps=4),
+        [ChatMessage(role="user", content="今天天气怎么样")],
+        trace=trace,
+    )
+
+    assert len(fake.calls) == 3
+    assert any(
+        n["node"] == "guard" and n["input"].get("reason") == "place" for n in trace.nodes
+    )
+    # 纠正提示必须真的进了下一轮 prompt，且不能点名被作废的地名
+    nudge = "".join(m.content for m in fake.calls[2][0] if m.role == "system")
+    assert "地名用户从没说过" in nudge
+    assert "湛江" not in nudge
+    assert events[-1].reason == "stop"
