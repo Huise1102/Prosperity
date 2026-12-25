@@ -24,6 +24,7 @@ backend/            FastAPI + 事件流 + SQLite
   app/core/         配置、事件模型、类型、错误、工作区（workspace.py）
   app/providers/    ollama_native / openai_compat / think_split
   app/agent/        上下文预算、工具注册表（tools.py）、ReAct 循环（loop.py）、@ 引用（mentions.py）
+                    自动检查回灌（checks.py）、命令白名单（allowlist.py）、执行轨迹（trace.py）、技能（skills.py）、MCP 接入（mcp.py）
   app/api/          health / models / sessions / chat(SSE) / tools / fs(文件管理)
 frontend/           Vite + React + TS（无第三方 UI 库）
   src/components/   会话、输入框、消息、设置、文件树（FileTree）、预览（Preview）、顶栏菜单
@@ -63,6 +64,27 @@ cd frontend; pnpm dev            # http://127.0.0.1:5173，/api 自动代理到 
 cd backend;  ..\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000
 ```
 
+## 命令行（CLI）
+
+第四种入口：同一个后端，终端里直接用。它只做客户端，协议（`/api/chat` 的 SSE + `/api/approvals`）与网页端完全一致，不复制任何 Agent 逻辑。
+
+```powershell
+cd backend
+..\.venv\Scripts\python.exe -m app.cli "看一下 backend/app/main.py 做了什么"
+..\.venv\Scripts\python.exe -m app.cli -p "总结这个报错" < err.log      # 非交互，正文只进 stdout
+git diff | ..\.venv\Scripts\python.exe -m app.cli -p "审一下这次改动"   # 管道输入
+```
+
+| 参数 | 作用 |
+| --- | --- |
+| `-p, --print` | 非交互：正文进 stdout、工具与审批信息进 stderr；**写盘审批一律拒绝**，权限默认只读 |
+| `--permission readonly\|workspace\|full` | 权限档位（交互式默认 `workspace`） |
+| `--model` / `--session` / `--skill` | 切模型、续会话（上一轮结束会打印会话 id）、启用技能（可重复） |
+| `--url` / `--stats` / `--thinking` | 后端地址（默认 `http://127.0.0.1:8765`，可用 `HARNESS_URL` 覆盖；若按「快速开始」起在 8000 就加 `--url http://127.0.0.1:8000`）、结束打印 finish 与耗时、把思考过程打到 stderr |
+
+- 交互式下写文件会先打印 diff 再问 `允许这次操作？[y/N]`，答 `y` 才落盘；
+- 退出码：`0` 正常、`1` 上游/网络错误、`2` 有写盘被拒绝、`130` Ctrl+C。
+
 ## 接本地模型（Ollama）
 
 ```powershell
@@ -100,7 +122,9 @@ AUTODL_MODEL_NAME=qwen3-30b-a3b
 
 ## 工具调用（M3 ReAct）
 
-`backend/app/agent/tools.py` 里注册了六个工具：读侧 `now`（当前时间）、`calc`（纯算术表达式）、`list_dir`、`read_file`；写侧 `write_file`（整份覆盖/新建）、`edit_file`（str_replace，old 必须唯一命中）。路径全部锁在工作区内，拒绝 `.env` / `.git` / `.venv` / `node_modules`。加工具就是加一个 `@tool` 装饰的 async 函数，`loop.py` 不认识任何具体工具。
+`backend/app/agent/tools.py` 里注册了十二个自研工具：检索侧 `glob`（按路径模式找文件，支持 `**`）、`grep`（正则搜内容，返回「文件:行号: 内容」，自动跳过 `.git` / `node_modules` / `.venv`）；读侧 `now`（当前时间）、`calc`（纯算术表达式）、`list_dir`、`read_file`；写侧 `write_file`（整份覆盖/新建）、`edit_file`（str_replace，old 必须唯一命中）、`run_shell`（执行命令）；联网侧 `search`（检索）、`fetch`（抓正文）；以及 `load_skill`（按需读取已启用技能的完整规范，技能正文不再整份注入）。路径全部锁在工作区内，拒绝 `.env` / `.git` / `.venv` / `node_modules`。加工具就是加一个 `@tool` 装饰的 async 函数，`loop.py` 不认识任何具体工具。
+
+除了自研工具，`data/mcp.yaml` 里声明的 MCP server 会在启动时以 stdio 拉起，工具按 `mcp__<server>__<tool>` 注册进同一张表（见 `agent/mcp.py`），调用走同一套超时/截断/异常闸。MCP 工具也算「会动外部状态」：只读档下既不暴露也不执行，工作区内修改档下每次调用都要你点一次同意（参数就是审批预览），完全访问档才直通。
 
 机制：
 
@@ -131,8 +155,8 @@ AUTODL_MODEL_NAME=qwen3-30b-a3b
 权限来自设置页（只读 / 工作区内修改 / 完全访问），随 `/api/chat` 的 `permission` 字段带上来。
 这是**本地自用工具**的取舍：校验放在后端执行点，但档位由前端声明——别把它当多租户的鉴权。
 
-已知边界：工具调用本身仍不落库（刷新后卡片消失，文字还在）；没有 shell 工具；没有「执行前弹窗确认」——
-审批留给下一步，现在靠权限档位 + 绝对路径黑名单兜底。
+已知边界：工具调用本身仍不落库（刷新后卡片消失，文字还在）；`run_shell` 有逐次审批 + 白名单，
+但没有沙箱隔离（命令直接落在宿主 shell）；批量编辑还没做，大范围重构仍要多次 `edit_file` 往返。
 
 ## 工作区与文件管理
 
@@ -140,7 +164,7 @@ harness 不是聊天框：模型得能看见你的仓库，你也得能看见它
 
 - 左侧栏「文件」标签 = 工作区树（懒加载，展开才请求下一层），顶部输入框按文件名搜；
 - 点任意文件 → 右侧预览：Markdown 有「预览 / 源码」切换，代码带行号，图片直接显示；
-- **预览宽度可拖**：抓住右栏左边缘往左拉（默认 480px，最窄 300，最宽窗口的 72%），
+- **预览宽度可拖**：抓住右栏左边缘往左拉（默认 360px，最窄 280，最宽到窗口宽 - 80px），
   `←/→` 也能调，双击分隔条回默认；宽度存 `localStorage["harness.panelWidth"]`，重开窗口还在；
   窗口变窄时宽度会被自动收回可用范围，≤900px 时右栏变成整屏浮层（此时不显示分隔条）；
 - 预览右上「引用」→ 把 `@相对路径` 插进输入框，发送时后端会把文件内容注入上下文。
@@ -205,6 +229,14 @@ harness 不是聊天框：模型得能看见你的仓库，你也得能看见它
 - **超时即拒绝**：5 分钟内没人点，按拒绝处理——你离开电脑时它不会替你把文件改了；断连/取消同理
   （`finally` 里 `cancel_run` 把挂起的审批全部收掉）；
 - **完全访问不打扰**：档位是 `full` 时闸门直接放行，只留改动记录。
+- **白名单免打扰**：`.harness/allow.json` 里声明过的命令直接放行，不再逐次弹审批：
+
+  ```json
+  ["python -m pytest", "pnpm exec tsc", "/^pnpm (run )?\\w+$/"]
+  ```
+
+  普通字符串按「前缀 + 词边界」匹配，`/…/` 包起来按正则 fullmatch；
+  带 `&&` `||` `|` `;` `<` `>`、反引号、`$(`、换行的复合命令一律不命中——免审批只覆盖「一条简单命令」。
 
 ## 撤销
 
@@ -219,13 +251,15 @@ harness 不是聊天框：模型得能看见你的仓库，你也得能看见它
 
 ## 设置页
 
-入口在侧边栏左下角（原来的 `v0.1 本地·AutoDL·API` 那一行），三栏：**通用设置 / 模型 / 插件**。
+入口在侧边栏左下角（原来的 `v0.1 本地·AutoDL·API` 那一行），五栏：**通用设置 / 模型 / 技能 / 偏好 / 插件**。
 
 | 分组 | 内容 | 是否真生效 |
 | --- | --- | --- |
-| 通用 | 权限、语言、外观、字号、发送方式、显示思考过程 | 外观（深/浅/跟随系统）、字号、发送方式、思考显示**立即生效**并写进 `localStorage`；权限与语言目前只记录偏好（内置工具全是只读，English 未做） |
+| 通用 | 权限、语言、外观、字号、发送方式、显示思考过程 | 外观（深/浅/跟随系统）、字号、发送方式、思考显示**立即生效**并写进 `localStorage`；权限会随请求带给后端（决定暴露哪些工具），语言目前只记录偏好 |
 | 模型 | **云端 API / 本地模型 / 服务器模型** 三张接入方式卡片，点进各自子页面可图形化增删改接入点（provider）与模型：填 base_url / api_key / 供应商、测试连接、设默认、自由切换三条线路 | **这是唯一的切模型入口**：顶部只留一个只读胶囊（显示当前模型 + 后端），点它直接跳到这一栏；选择会写进 `localStorage`，下次打开还是它。设备连接地址（手机连 PC）也在这组 |
-| 插件 | 内置工具（读 `/api/tools`，来自后端注册表）+ 三个未接入的扩展位 | 只读 |
+| 技能 | 勾选本轮要注入的技能（`skills/` 与 `data/skills/` 下的 Markdown），支持查看正文与删除用户技能 | 勾选的技能只下发「名称 + 描述」菜单，正文由模型按需 `load_skill` 拉取；每轮随请求带给后端 |
+| 插件 | 内置工具清单（读 `/api/tools`，来自后端注册表）+ 三张扩展位：联网搜索 / MCP 服务 / 文件写入 | 只读；扩展位的启用状态按真实注册表动态判定（例如出现 `mcp__*` 工具才显示 MCP 已启用） |
+| 偏好 | 单份 Markdown 个人偏好（`data/harness.md`），与工作区根 `AGENTS.md` 一起按「项目规则 → 个人偏好」注入 | 保存后下一轮生效，单份上限 12000 字符 |
 
 主题是变量驱动的：`:root` 是深色，`:root[data-theme="light"]` 只覆盖变量，组件样式一律走 `var()`；字号只改 `--bubble-fs`，不动界面密度。偏好存在 `harness.prefs`，首帧前由 `initPrefs()` 落到 `<html data-theme data-fs>`，不会闪白。
 
@@ -334,10 +368,44 @@ $env:JAVA_HOME="<JDK21 路径>"; $env:ANDROID_HOME="$env:LOCALAPPDATA\Android\Sd
 - `stream_options` 只能在流式请求里出现，非流式分支必须剔除（vLLM 会 400）。
 - 界面里没有「保存 / 新建 / 删除」按钮：改文件目前只能由模型通过写工具做（这也符合 harness 的用法），
   人手上的写操作留到需要时再加。
-- 审批只覆盖写盘工具；shell 这类「执行型」工具还不存在，将来加了要复用同一个闸。
+- 审批只覆盖写盘工具（`write_file` / `edit_file` / `run_shell`）；`run_shell` 属于执行型工具，复用同一个闸。
+- 自动检查每轮最多跑一次，命令只来自 `.harness/checks.json`；全量 pytest 约 15–20s，所以只放你愿意每轮承担的命令。
+- 命令白名单只覆盖「一条简单命令」：带 `&&` `|` `;` 重定向的复合命令仍会弹审批，也不会命中正则项。
 - 撤销不支持跨行区间的精细回滚：改的是整份文件，不是某一段。
 - 预览不做语法高亮：没引第三方高亮库，代码块只有等宽 + 行号，够读但不炫。
 
+## 上下文管理
+
+按「先便宜后昂贵」分三层，全部在 `backend/app/agent/` 下：
+
+| 层 | 位置 | 规则 |
+| --- | --- | --- |
+| 工具结果清理 | `context.py` | 只保留最近 1 条工具输出原文，更早的换成占位符；文件类被清或整轮被丢时，追加「动手前先 read_file 重新取证」提示 |
+| 滑动窗口 | `context.py` | 超预算时按「整轮」从最老开始丢，system 永不丢，不留半个 tool 对 |
+| 历史压缩 | `compact.py` | token 超过可用预算一半、或用户轮数达 12 且历史够大时，保留最近 3 轮，其余压成 400 字结构化摘要；首次压缩把最初请求原文作为锚点 |
+
+工具输出本身也设了上限（`search` 1200 字符、`fetch` 1500 字符、单次工具 4000 字符），天气意图下 `search` 还会代抓首选页正文，省掉一轮请求。
+
+## 自动检查（诊断回灌）
+
+「改完」不等于「改对」。仓库可以在 `.harness/checks.json` 里声明检查命令，写盘成功后自动跑一遍；
+不通过就把错误摘要回灌成一条 system 消息，追加一轮纠正（每轮只跑一次、只兜一次，只读权限下不执行）。
+
+```json
+[
+  { "name": "后端测试", "cmd": "python -m pytest -q -x", "cwd": "backend", "when": ["backend/**/*.py"] },
+  { "name": "前端类型", "cmd": "pnpm exec tsc --noEmit", "cwd": "frontend", "when": ["frontend/**/*.ts", "frontend/**/*.tsx"] }
+]
+```
+
+- `when` 按本轮改过的文件过滤，命不中就不跑；不写 `when` 表示只要写了盘就跑。
+- 没有这份文件时读环境变量 `HARNESS_CHECK_CMDS`（`;` 分隔，cwd 固定工作区根）。
+- 两边都没有就整段跳过，默认零开销；`cwd` 越界、命令不存在（exit 127/9009）都按跳过处理。
+- 失败摘要只留报错行（pytest 的 `FAILED`、tsc 的 `error TS`、Traceback），上限 1200 字符。
+- 执行痕迹在 Trace 里是 `checks` 节点，失败还会多一个 `guard`（reason=`checks`），弹窗顶部直接显示回灌的摘要。
+
+实现见 `backend/app/agent/checks.py`，接入点在 `loop.py` 的工具批次之后。
+
 ## 后续（见 harness方案.md）
 
-M3（工具 + ReAct）已落地，见上文「工具调用」一节。下一步 M4：`/v1/chat/completions` 对外 + trace + 金标集回归；工具调用落库（刷新会话保留卡片）也算 M4 的顺手活。
+M3（工具 + ReAct）、Trace（`/api/chat` 的 `trace` 事件 + 前端弹窗 + 落库回读）都已落地。下一步 M4：`/v1/chat/completions` 对外 + 金标集回归；工具调用落库（刷新会话保留卡片）也算 M4 的顺手活。
