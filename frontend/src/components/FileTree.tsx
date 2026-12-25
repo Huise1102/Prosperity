@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { fetchTree, searchFiles } from "../api/client";
+import { fetchTree, fetchWorkspace, searchFiles, switchWorkspace } from "../api/client";
 import type { FsEntry } from "../types";
 
 interface Props {
@@ -7,6 +7,8 @@ interface Props {
   activePath: string | null;
   refreshKey: number;
   onOpen: (path: string) => void;
+  /** 切换工作区成功后通知外层：重新拉工作区信息、清预览 */
+  onWorkspaceSwitched?: () => void;
 }
 
 const FolderIcon = (
@@ -45,7 +47,7 @@ export function fmtSize(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-export function FileTree({ rootName, activePath, refreshKey, onOpen }: Props) {
+export function FileTree({ rootName, activePath, refreshKey, onOpen, onWorkspaceSwitched }: Props) {
   const [dirs, setDirs] = useState<Record<string, FsEntry[]>>({});
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set([""]));
   const [loading, setLoading] = useState<Set<string>>(() => new Set());
@@ -53,6 +55,12 @@ export function FileTree({ rootName, activePath, refreshKey, onOpen }: Props) {
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<FsEntry[] | null>(null);
   const [open, setOpen] = useState(false);
+  // 切换工作区弹窗
+  const [picker, setPicker] = useState(false);
+  const [pathInput, setPathInput] = useState("");
+  const [recent, setRecent] = useState<string[]>([]);
+  const [switching, setSwitching] = useState(false);
+  const [switchErr, setSwitchErr] = useState("");
   const busy = useRef<Set<string>>(new Set());
 
   const load = useCallback(async (path: string) => {
@@ -99,6 +107,43 @@ export function FileTree({ rootName, activePath, refreshKey, onOpen }: Props) {
     }, 220);
     return () => clearTimeout(timer);
   }, [query]);
+
+  const openPicker = useCallback(async () => {
+    setPicker(true);
+    setSwitchErr("");
+    try {
+      const ws = await fetchWorkspace();
+      setRecent(ws.recent || []);
+      setPathInput(ws.root);
+    } catch {
+      setRecent([]);
+    }
+  }, []);
+
+  const doSwitch = useCallback(
+    async (path: string) => {
+      const target = path.trim();
+      if (!target || switching) return;
+      setSwitching(true);
+      setSwitchErr("");
+      try {
+        await switchWorkspace(target);
+        // 换了根：目录缓存、展开状态、搜索结果全部作废，只重拉根目录
+        setDirs({});
+        setExpanded(new Set([""]));
+        setHits(null);
+        setQuery("");
+        setPicker(false);
+        onWorkspaceSwitched?.();
+        void load("");
+      } catch (exc) {
+        setSwitchErr(String(exc instanceof Error ? exc.message : exc));
+      } finally {
+        setSwitching(false);
+      }
+    },
+    [load, onWorkspaceSwitched, switching],
+  );
 
   const toggle = (path: string) => {
     setExpanded((prev) => {
@@ -165,9 +210,18 @@ export function FileTree({ rootName, activePath, refreshKey, onOpen }: Props) {
   return (
     <div className="filetree">
       <div className="tree-head">
-        <span className="tree-root" title={rootName}>
-          {rootName || "工作区"}
-        </span>
+        <button className="tree-root" title="切换工作区" onClick={() => void openPicker()}>
+          <span className="tree-root-name">{rootName || "工作区"}</span>
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+            <path
+              d="M3 5.5h9M9.6 3l2.6 2.5L9.6 8M13 10.5H4M6.4 8 3.8 10.5 6.4 13"
+              stroke="currentColor"
+              strokeWidth="1.3"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+        </button>
         <div className="tree-search">
           <input
             value={query}
@@ -207,6 +261,70 @@ export function FileTree({ rootName, activePath, refreshKey, onOpen }: Props) {
           rows
         )}
       </div>
+
+      {picker ? (
+        <div className="about-mask" onClick={() => setPicker(false)}>
+          <div
+            className="ws-picker"
+            role="dialog"
+            aria-modal="true"
+            aria-label="切换工作区"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="ws-picker-head">
+              <strong>切换工作区</strong>
+              <button className="btn-ghost tiny" onClick={() => setPicker(false)}>
+                关闭
+              </button>
+            </div>
+            <p className="ws-picker-hint">
+              换一个目录继续干活：文件树、文件工具、自动检查都会跟着换根。切换后建议新建一个会话，
+              免得旧会话的上下文还指着原来的项目。
+            </p>
+            <label className="ws-picker-label" htmlFor="ws-path">
+              目录绝对路径
+            </label>
+            <div className="ws-picker-row">
+              <input
+                id="ws-path"
+                value={pathInput}
+                spellCheck={false}
+                placeholder="例如 D:\code\my-project"
+                onChange={(e) => setPathInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void doSwitch(pathInput);
+                }}
+              />
+              <button
+                className="btn-primary tiny"
+                disabled={switching}
+                onClick={() => void doSwitch(pathInput)}
+              >
+                {switching ? "切换中…" : "切换"}
+              </button>
+            </div>
+            {switchErr ? <div className="ws-picker-error">{switchErr}</div> : null}
+            {recent.length ? (
+              <>
+                <div className="ws-picker-label">最近用过</div>
+                <div className="ws-picker-recent">
+                  {recent.map((path) => (
+                    <button
+                      key={path}
+                      className="ws-recent-item"
+                      title={path}
+                      onClick={() => void doSwitch(path)}
+                    >
+                      <span className="ws-recent-name">{path.split(/[\\/]/).filter(Boolean).pop()}</span>
+                      <span className="ws-recent-path">{path}</span>
+                    </button>
+                  ))}
+                </div>
+              </>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
