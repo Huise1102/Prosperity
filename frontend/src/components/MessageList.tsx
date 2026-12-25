@@ -151,6 +151,7 @@ const GUARD_REASONS: Record<string, string> = {
   realtime: "实时信息没有取证",
   repeat: "回答与上轮重复",
   digits: "数字缺少正文依据",
+  place: "地点缺少依据",
   checks: "自动检查未通过",
   repeat_tool: "工具调用重复",
 };
@@ -161,6 +162,25 @@ function describeNode(n: TraceNodeInfo): string {
   const out = (n.output || {}) as Record<string, unknown>;
   if (n.node === "context") {
     return `${Number(inp.history || 0)} 条历史 → 入模 ${Number(out.messages || 0)} 条`;
+  }
+  if (n.node === "session") {
+    const parts = [`历史 ${Number(out.history || 0)} 条`, `权限 ${String(inp.permission || "workspace")}`];
+    if (out.compacted) parts.push("已压缩");
+    if (Number(out.plan || 0)) parts.push(`沿用清单 ${Number(out.plan)} 项`);
+    return parts.join(" · ");
+  }
+  if (n.node === "intent") {
+    const hits: string[] = [];
+    if (out.realtime) hits.push("实时信息");
+    if (out.edit) hits.push("文件改动");
+    if (out.followup) hits.push("承接追问");
+    if (out.md_notice) hits.push("Markdown 约束");
+    return hits.length ? `命中：${hits.join(" / ")}` : "未命中特殊意图，直接回答";
+  }
+  if (n.node === "finalize") {
+    return `收尾：${String(inp.finish || "stop")} · 共 ${Number(out.steps || 0)} 轮 · 守卫 ${
+      Number(out.guards || 0)
+    } 次`;
   }
   if (n.node === "model_call") {
     const parts = [`第 ${Number(inp.round || 1)} 轮`, `${Number(out.chars || 0)} 字`];
@@ -183,7 +203,9 @@ function describeNode(n: TraceNodeInfo): string {
   if (n.node === "guard") {
     const reason = String(inp.reason || "");
     const nums = Array.isArray(out.numbers) ? (out.numbers as string[]) : [];
-    const detail = nums.length ? `（${nums.join("、")}）` : "";
+    const places = Array.isArray(out.places) ? (out.places as string[]) : [];
+    const marks = [...nums, ...places];
+    const detail = marks.length ? `（${marks.join("、")}）` : "";
     return `${GUARD_REASONS[reason] || reason}${detail} → 追加纠正轮`;
   }
   return "";
@@ -192,7 +214,12 @@ function describeNode(n: TraceNodeInfo): string {
 function TraceModal({ trace, onClose }: { trace: TraceInfo; onClose: () => void }) {
   const nodes = trace.nodes || [];
   // 上下文节点里记着本轮注入的技能策略：on_demand 只下发菜单，容易看成「技能全量塞进去了」
-  const ctx = (nodes.find((n) => n.node === "context")?.output || {}) as Record<string, unknown>;
+  // compacted 记在 input 侧、消息数记在 output 侧，两半合起来看
+  const ctxNode = nodes.find((n) => n.node === "context");
+  const ctx = {
+    ...((ctxNode?.input || {}) as Record<string, unknown>),
+    ...((ctxNode?.output || {}) as Record<string, unknown>),
+  } as Record<string, unknown>;
   const skillIds = Array.isArray(ctx.skill_ids) ? (ctx.skill_ids as string[]) : [];
   const skillNote =
     skillIds.length && ctx.skill_mode === "on_demand"
@@ -239,6 +266,9 @@ function TraceModal({ trace, onClose }: { trace: TraceInfo; onClose: () => void 
         </div>
 
         <div className="trace-metrics">
+          <span>
+            <strong>{nodes.length}</strong> 步链路
+          </span>
           <span>
             <strong>{trace.steps || 0}</strong> 轮模型调用
           </span>
