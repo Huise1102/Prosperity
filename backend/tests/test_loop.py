@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
-from app.agent import loop
+from app.agent import checks, loop
+from app.agent.trace import Trace
 from app.core.config import ModelConfig
 from app.core.events import End, ErrorEvent, TextDelta, ToolCall, ToolResult, Usage
 from app.core.types import ChatMessage
@@ -45,8 +48,8 @@ def make_cfg(**kw) -> ModelConfig:
     return ModelConfig(**base)
 
 
-async def collect(cfg: ModelConfig, messages: list[ChatMessage]) -> list:
-    return [ev async for ev in loop.run_turn(cfg, messages)]
+async def collect(cfg: ModelConfig, messages: list[ChatMessage], **kw) -> list:
+    return [ev async for ev in loop.run_turn(cfg, messages, **kw)]
 
 
 def kinds(events: list) -> list[str]:
@@ -191,3 +194,221 @@ async def test_repeat_answer_triggers_nudge(monkeypatch):
     second = fake.calls[1][0]
     assert any(m.role == "system" and "几乎相同" in m.content for m in second)
     assert kinds(events).count("text_reset") == 1
+
+
+def test_unsupported_numbers_only_flags_multi_digit_claims():
+    evidence = '宿迁 晴 -1~4℃ 湿度 41% 北风 3级'
+    # 编造的 85 被抓出来，正文里的 41 不算；单个数字（序号/量级）不追究
+    assert loop._unsupported_numbers('气温3℃，湿度85%，体感-1℃', evidence) == ['85']
+    # 没有工具输出时不做判断
+    assert loop._unsupported_numbers('湿度 85%', '') == []
+
+
+async def test_plan_tool_pushes_event_and_reminds_next_round(monkeypatch):
+    """todo_write 之后：推送 plan 事件、下一轮 prompt 带上清单、Trace 有 plan 节点。"""
+    fake = patch(monkeypatch, FakeProvider([
+        [
+            ToolCall(
+                id="c1",
+                name="todo_write",
+                args='{"items": [{"content": "读代码"}, {"content": "改文件"}]}',
+            ),
+            End(reason="tool_calls"),
+        ],
+        [TextDelta("做完了"), End(reason="stop")],
+    ]))
+
+    trace = Trace(run_id="r_plan", session_id="s_plan")
+    events = [
+        ev async for ev in loop.run_turn(
+            make_cfg(max_steps=4),
+            [ChatMessage(role="user", content="帮我重构一下")],
+            trace=trace,
+        )
+    ]
+
+    plans = [ev for ev in events if ev.TYPE == "plan"]
+    assert plans and plans[0].items[0]["content"] == "读代码"
+
+    # 第二轮请求里必须带清单提醒（工具结果会被上下文清理抹掉）
+    second = fake.calls[1][0]
+    assert any(m.role == "system" and "当前任务清单" in m.content for m in second)
+    assert any(n["node"] == "plan" for n in trace.nodes)
+    assert events[-1].reason == "stop"
+
+
+async def test_write_triggers_checks_and_retry(monkeypatch):
+    """写盘成功后要自动跑检查；失败就把摘要回灌并再给一轮，Trace 里要留痕。"""
+    fake = patch(monkeypatch, FakeProvider([
+        [
+            ToolCall(id="c1", name="write_file", args='{"path": "a.py", "content": "x"}'),
+            End(reason="tool_calls"),
+        ],
+        [TextDelta("已按报错修好。"), End(reason="stop")],
+    ]))
+
+    async def fake_call(name, args):
+        return True, "已写入"
+
+    async def fake_run(items, **kw):
+        return False, "FAILED tests/test_a.py::test_b", [{"name": "后端测试", "ok": False}]
+
+    monkeypatch.setattr(loop.tools, "call", fake_call)
+    monkeypatch.setattr(loop.checks, "discover", lambda changed: [
+        checks.Check(cmd="pytest -q", cwd="backend")
+    ])
+    monkeypatch.setattr(loop.checks, "run", fake_run)
+
+    trace = Trace(run_id="r_test", session_id="s_test")
+    events = [
+        ev async for ev in loop.run_turn(
+            make_cfg(max_steps=4),
+            [ChatMessage(role="user", content="改一下 a.py")],
+            permission="workspace",
+            trace=trace,
+        )
+    ]
+
+    # 写盘那一轮不会直接收尾：检查失败后会带着摘要再请求一轮
+    assert len(fake.calls) == 2
+    second = fake.calls[1][0]
+    assert any(m.role == "system" and "自动检查" in m.content for m in second)
+    assert any(n["node"] == "checks" and n["output"]["ok"] is False for n in trace.nodes)
+    assert any(
+        n["node"] == "guard" and n["input"]["reason"] == "checks" for n in trace.nodes
+    )
+    assert events[-1].reason == "stop"
+
+
+async def test_readonly_permission_skips_checks(monkeypatch):
+    """只读权限下不跑检查：这种会话本来就不该有写盘动作。"""
+    fake = patch(monkeypatch, FakeProvider([
+        [
+            ToolCall(id="c1", name="write_file", args='{"path": "a.py", "content": "x"}'),
+            End(reason="tool_calls"),
+        ],
+        [TextDelta("完成。"), End(reason="stop")],
+    ]))
+
+    async def fake_call(name, args):
+        return True, "已写入"
+
+    def boom(changed):
+        raise AssertionError("只读权限不应触发自动检查")
+
+    monkeypatch.setattr(loop.tools, "call", fake_call)
+    monkeypatch.setattr(loop.checks, "discover", boom)
+
+    await collect(
+        make_cfg(max_steps=4),
+        [ChatMessage(role="user", content="改一下 a.py")],
+        permission="readonly",
+    )
+    assert len(fake.calls) == 2
+
+
+async def test_read_only_batch_runs_concurrently(monkeypatch):
+    """同批只读调用必须并发：三条都先进入执行，才轮到出结果。"""
+    order: list[str] = []
+
+    async def fake_call(name, args):
+        order.append(f"enter {name}")
+        for _ in range(3):
+            await asyncio.sleep(0)
+        order.append(f"exit {name}")
+        return True, f"{name} 的结果"
+
+    monkeypatch.setattr(loop.tools, "call", fake_call)
+    calls = [
+        ToolCall(id=f"c{i}", name="read_file", args=f'{{"path": "f{i}.txt"}}')
+        for i in range(3)
+    ]
+    patch(monkeypatch, FakeProvider([
+        [*calls, End(reason="tool_calls")],
+        [TextDelta("好了"), End(reason="stop")],
+    ]))
+
+    events = await collect(
+        make_cfg(max_steps=3), [ChatMessage(role="user", content="读三个文件")]
+    )
+    enters = [i for i, x in enumerate(order) if x.startswith("enter")]
+    exits = [i for i, x in enumerate(order) if x.startswith("exit")]
+    assert len(enters) == 3 and len(exits) == 3
+    assert max(enters) < min(exits)          # 交叉进入再退出 = 真并发
+    # 结果事件仍按模型给出的调用顺序发，前端卡片不会乱序
+    assert [ev.id for ev in events if ev.TYPE == "tool_result"] == ["c0", "c1", "c2"]
+
+
+async def test_write_batch_stays_serial(monkeypatch):
+    """写盘要按顺序落、还可能弹审批，绝不能并发。"""
+    order: list[str] = []
+
+    async def fake_call(name, args):
+        order.append("enter")
+        await asyncio.sleep(0)
+        order.append("exit")
+        return True, "ok"
+
+    monkeypatch.setattr(loop.tools, "call", fake_call)
+    monkeypatch.setattr(loop.checks, "discover", lambda changed: [])
+    calls = [
+        ToolCall(id=f"w{i}", name="write_file", args=f'{{"path": "f{i}.md", "content": "x"}}')
+        for i in range(2)
+    ]
+    patch(monkeypatch, FakeProvider([
+        [*calls, End(reason="tool_calls")],
+        [TextDelta("好了"), End(reason="stop")],
+    ]))
+
+    await collect(make_cfg(max_steps=3), [ChatMessage(role="user", content="改两个文件")])
+    assert order == ["enter", "exit", "enter", "exit"]
+
+
+async def test_identical_tool_call_reuses_cached_result(monkeypatch):
+    """同一调用重复出现时复用上次结果，并在重复两次后注入纠正提示。"""
+    seen: list[str] = []
+
+    async def fake_call(name, args):
+        seen.append(args)
+        return True, "文件内容"
+
+    monkeypatch.setattr(loop.tools, "call", fake_call)
+    patch(monkeypatch, FakeProvider([
+        [ToolCall(id="c1", name="read_file", args='{"path": "a.md"}'), End(reason="tool_calls")],
+        [ToolCall(id="c2", name="read_file", args='{"path": "a.md"}'), End(reason="tool_calls")],
+        [ToolCall(id="c3", name="read_file", args='{"path": "a.md"}'), End(reason="tool_calls")],
+        [TextDelta("好了"), End(reason="stop")],
+    ]))
+
+    trace = Trace(run_id="r_rep", session_id="s_rep")
+    events = [ev async for ev in loop.run_turn(
+        make_cfg(max_steps=6), [ChatMessage(role="user", content="读 a.md")], trace=trace,
+    )]
+    # 只有第一次真的执行；后两次直接吃缓存，不再碰工具
+    assert len(seen) == 1
+    results = [ev for ev in events if ev.TYPE == "tool_result"]
+    assert "复用上次结果" in results[1].content
+    assert any(n["node"] == "guard" and n["input"].get("reason") == "repeat_tool"
+               for n in trace.nodes)
+
+
+async def test_repeat_beyond_limit_stops_executing(monkeypatch):
+    """重复超过上限后返回「已停止执行」，让模型换参数或直接回答。"""
+    seen: list[str] = []
+
+    async def fake_call(name, args):
+        seen.append(args)
+        return True, "文件内容"
+
+    monkeypatch.setattr(loop.tools, "call", fake_call)
+    patch(monkeypatch, FakeProvider([
+        [ToolCall(id=f"c{i}", name="read_file", args='{"path": "a.md"}'), End(reason="tool_calls")]
+        for i in range(loop.REPEAT_TOOL_MAX + 1)
+    ] + [[TextDelta("好了"), End(reason="stop")]]))
+
+    events = await collect(
+        make_cfg(max_steps=8), [ChatMessage(role="user", content="读 a.md")]
+    )
+    assert len(seen) == 1
+    results = [ev for ev in events if ev.TYPE == "tool_result"]
+    assert "已停止执行" in results[-1].content
