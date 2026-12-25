@@ -1,13 +1,13 @@
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
-import { deleteSkill, fetchSkills, fetchTools, saveSkill } from "../api/client";
-import type { ProviderHealth, SkillInfo, ToolInfo } from "../api/client";
+import { deleteSkill, fetchPreferences, fetchSkills, fetchTools, savePreferences, saveSkill } from "../api/client";
+import type { PreferencesView, ProviderHealth, SkillInfo, ToolInfo } from "../api/client";
 import { effectiveOrigin, getServerUrl, setServerUrl } from "../config";
 import { DEFAULT_PREFS, getEnabledSkills, resetPrefs, setEnabledSkills as saveEnabledSkills, setPrefs, usePrefs } from "../settings";
 import type { FontSize, Permission, SendMode, ThemeMode } from "../settings";
 import { ModelSettings } from "./ModelSettings";
 
-type Tab = "general" | "models" | "skills" | "plugins";
+type Tab = "general" | "models" | "skills" | "prefs" | "plugins";
 
 interface Props {
   open: boolean;
@@ -80,12 +80,23 @@ const TAB_ICONS: Record<Tab, ReactNode> = {
       <path d="M8 1.8 9.5 6l4.2 1.5-4.2 1.5L8 13.2 6.5 9 2.3 7.5 6.5 6 8 1.8Z" strokeLinejoin="round" />
     </svg>
   ),
+  prefs: (
+    <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.4">
+      <path d="M2.6 2.8h4.1c.9 0 1.3.5 1.3 1.2v9.2c0-.7-.5-1.2-1.3-1.2H2.6Z" strokeLinejoin="round" />
+      <path
+        d="M13.4 2.8H9.3c-.9 0-1.3.5-1.3 1.2v9.2c0-.7.5-1.2 1.3-1.2h4.1Z"
+        strokeLinejoin="round"
+        opacity="0.7"
+      />
+    </svg>
+  ),
 };
 
 const TABS: { key: Tab; label: string }[] = [
   { key: "general", label: "通用设置" },
   { key: "models", label: "模型" },
   { key: "skills", label: "技能" },
+  { key: "prefs", label: "偏好" },
   { key: "plugins", label: "插件" },
 ];
 
@@ -135,6 +146,11 @@ export function Settings({
   } | null>(null);
   const [skillSaving, setSkillSaving] = useState(false);
   const [skillError, setSkillError] = useState("");
+  const [prefView, setPrefView] = useState<PreferencesView | null>(null);
+  const [prefBody, setPrefBody] = useState<string | null>(null);
+  const [prefSaving, setPrefSaving] = useState(false);
+  const [prefError, setPrefError] = useState("");
+  const [prefSaved, setPrefSaved] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -146,6 +162,18 @@ export function Settings({
     setOpenSkill(null);
     setSkillForm(null);
     setSkillError("");
+    setPrefError("");
+    setPrefSaved(false);
+    setPrefBody(null);
+    fetchPreferences()
+      .then((d) => {
+        setPrefView(d);
+        setPrefBody(d.body);
+      })
+      .catch((err) => {
+        setPrefView(null);
+        setPrefError(`读取偏好失败：${(err as Error).message}`);
+      });
     fetchTools()
       .then((d) => setPluginList(d.tools))
       .catch(() => setPluginList([]));
@@ -263,6 +291,35 @@ export function Settings({
       setSkillError("");
     } catch (err) {
       setSkillError((err as Error).message);
+    }
+  };
+
+  const restorePref = () => {
+    if (!prefView) return;
+    setPrefBody(prefView.default);
+    setPrefError("");
+    setPrefSaved(false);
+  };
+
+  const submitPrefs = async () => {
+    if (prefBody === null || prefSaving) return;
+    const max = prefView?.max_chars ?? 12000;
+    if (prefBody.length > max) {
+      setPrefError(`偏好不能超过 ${max} 字符`);
+      return;
+    }
+    setPrefSaving(true);
+    setPrefError("");
+    setPrefSaved(false);
+    try {
+      const d = await savePreferences({ body: prefBody });
+      setPrefView(d);
+      setPrefBody(d.body);
+      setPrefSaved(true);
+    } catch (err) {
+      setPrefError((err as Error).message);
+    } finally {
+      setPrefSaving(false);
     }
   };
 
@@ -461,7 +518,7 @@ export function Settings({
                   <div className="bucket-head">
                     <span className="bucket-title">技能库</span>
                     <span className="bucket-note">
-                      启用后随每次对话注入 system 上下文，不写进会话历史
+                      启用后只把名称和描述下发给模型，正文在相关时由模型自己加载
                     </span>
                   </div>
                   <button className="btn-primary tiny" onClick={openNewSkill}>
@@ -593,8 +650,88 @@ export function Settings({
 
                 <div className="settings-note">
                   <span>
-                    技能由图形界面保存到 <code>data/skills/</code>；标识与内置技能相同时会覆盖内置内容，
+                    勾选只是把这些技能放进菜单（id + 描述）；模型按任务相关性调用{" "}
+                    <code>load_skill</code> 取正文。技能由图形界面保存到{" "}
+                    <code>data/skills/</code>；标识与内置技能相同时会覆盖内置内容，
                     删除后恢复。模型不能改写技能。
+                  </span>
+                </div>
+              </>
+            ) : null}
+
+            {tab === "prefs" ? (
+              <>
+                <div className="bucket-head">
+                  <span className="bucket-title">偏好</span>
+                  <span className="bucket-note">
+                    你自己编写的长期约定，每轮对话注入，模型调用工具前也会读到
+                  </span>
+                </div>
+
+                {prefView ? (
+                  <div className="prefs-hint">
+                    工作区根 <code>{prefView.agents.path}</code>：
+                    {prefView.agents.exists
+                      ? `已发现（${prefView.agents.chars} 字符），会先于下面的个人偏好注入`
+                      : "未发现，可在仓库根自己新建一份项目规则"}
+                  </div>
+                ) : null}
+
+                {prefBody === null ? (
+                  <div className="plugin-desc muted">{prefError || "读取中…"}</div>
+                ) : (
+                  <>
+                    <div className="prefs-block">
+                      <div className="prefs-head">
+                        <div>
+                          <div className="srow-title">harness.md</div>
+                          <div className="srow-desc">
+                            写你的习惯与要求：沟通风格、做事方式、不要做什么
+                          </div>
+                        </div>
+                        <button className="btn-ghost tiny" onClick={restorePref}>
+                          恢复模板
+                        </button>
+                      </div>
+                      <textarea
+                        className="prefs-editor"
+                        value={prefBody}
+                        rows={16}
+                        spellCheck={false}
+                        placeholder="在这里写下希望模型长期遵守的约定…"
+                        onChange={(e) => {
+                          setPrefBody(e.target.value);
+                          setPrefSaved(false);
+                        }}
+                      />
+                      <div
+                        className={`prefs-count${
+                          prefView && prefBody.length > prefView.max_chars ? " over" : ""
+                        }`}
+                      >
+                        {prefBody.length} / {prefView?.max_chars ?? 12000} 字符
+                        {prefView ? ` · ${prefView.path}` : ""}
+                      </div>
+                    </div>
+
+                    {prefError ? <div className="test-err">{prefError}</div> : null}
+                    <div className="skill-form-actions">
+                      {prefSaved ? <span className="test-ok">已保存，下一轮对话生效</span> : null}
+                      <button
+                        className="btn-primary tiny"
+                        disabled={prefSaving}
+                        onClick={() => void submitPrefs()}
+                      >
+                        {prefSaving ? "保存中…" : "保存偏好"}
+                      </button>
+                    </div>
+                  </>
+                )}
+
+                <div className="settings-note">
+                  <span>
+                    注入顺序：AGENTS.md（项目规则）→ harness.md（个人偏好）→ 工具铁律；
+                    留空则跳过。个人偏好保存在 <code>data/harness.md</code>（不进 git）。
                   </span>
                 </div>
               </>
