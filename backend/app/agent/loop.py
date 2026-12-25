@@ -12,7 +12,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import difflib
+import re
 import time
 from typing import AsyncIterator, Awaitable, Callable
 
@@ -22,6 +24,7 @@ from ..core.events import (
     End,
     ErrorEvent,
     Event,
+    PlanEvent,
     TextDelta,
     TextReset,
     ToolCall,
@@ -30,8 +33,9 @@ from ..core.events import (
 )
 from ..core.types import ChatMessage, ChatOptions
 from ..providers import get_provider
-from . import tools
-from .context import trim
+from . import checks, tools
+from .context import messages_tokens, trim
+from .trace import ARGS_CLIP, RESULT_CLIP, Trace, clip, since, stopwatch
 
 
 EDIT_INTENT_WORDS = (
@@ -61,6 +65,69 @@ REPEAT_NUDGE = (
     "不要重复原答案：换检索词、换工具（search → fetch）、"
     "或明确说明你拿不到数据的原因和限制。"
 )
+# 数字取证：实测里模型会一边引用抓到的「晴 / -6～4℃」，一边编出「3℃ / 湿度 85%」，
+# 后者在正文里根本不存在。这里只约束「有没有依据」，不改写内容。
+DIGIT_NUDGE = (
+    "【系统检查】你回答里的这些数字在本轮工具返回的正文里找不到：{nums}。\n"
+    "数字必须有依据：要么换成正文里真实出现的数值（注意单位与城市要对上），"
+    "要么删掉这些数字并说明「无法获取」。禁止编造温度、湿度、百分比、价格等具体数据。"
+)
+_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
+
+# 一批只读调用最多并发这么多：再多收益有限，反而把后端连接和工具超时压满
+PARALLEL_MAX = 4
+# 同一工具调用（name + 参数完全相同）最多真正执行这么多次，超过就不再执行。
+# 实测弱模型会因为工具结果被上下文清理抹掉而原地重试，能空转几十轮。
+REPEAT_TOOL_MAX = 3
+# 会改盘、要审批、或改共享状态（清单）的工具不能并发，必须逐条串行
+_SERIAL_TOOLS = {"todo_write", "load_skill"} | tools.WRITE_TOOLS
+
+
+def _parallel_safe(name: str) -> bool:
+    """只读工具可以并发；写工具、MCP 工具（需要逐次审批）与清单/技能读取走串行。"""
+    return name not in _SERIAL_TOOLS and not name.startswith(tools.MCP_PREFIX)
+
+
+async def _run_tool(
+    cid: str,
+    tc: ToolCall,
+    cache: dict[str, tuple[bool, str]],
+    repeats: dict[str, int],
+) -> tuple[bool, str, int]:
+    """执行单条工具：绑定 call id、按「name+参数」去重，返回 (ok, 输出, 耗时 ms)。
+
+    只读工具重复调用直接复用上次结果——结果常被上下文清理抹掉，模型会以为没执行而原地重试。
+    写工具与 MCP 工具不去重（副作用不可假设幂等），仍逐条真跑。
+    """
+    key = f"{tc.name}\x00{tc.args or ''}"
+    repeats[key] = repeats.get(key, 0) + 1
+    reusable = tc.name not in tools.WRITE_TOOLS and not tc.name.startswith(tools.MCP_PREFIX)
+    if reusable and key in cache:
+        if repeats[key] > REPEAT_TOOL_MAX:
+            return False, (
+                f"同一调用已重复 {repeats[key]} 次，已停止执行："
+                "换参数，或直接依据已有结果回答。"
+            ), 0
+        ok, out = cache[key]
+        return ok, f"（相同调用已执行过，直接复用上次结果，不要重复调用）\n{out}", 0
+
+    tools.set_call(cid)
+    at = stopwatch()
+    ok, out = await tools.call(tc.name, tc.args)
+    if reusable:
+        cache[key] = (ok, out)
+    return ok, out, since(at)
+
+
+def _unsupported_numbers(said: str, evidence: str) -> list[str]:
+    """回答里出现、但本轮工具输出里找不到的数字（只挑两位数以上，避免误伤序号）。"""
+    if not evidence:
+        return []
+    known = set(_NUM_RE.findall(evidence))
+    missing = {n for n in _NUM_RE.findall(said) if n not in known and len(n) >= 2}
+    return sorted(missing)
+
+
 # 弱模型最常见的失败不是改错，而是「只把结果写在回复里，文件一个字节没动」。
 # 这道闸在整轮结束时兜一次：有改动意图但没有任何写工具成功 → 追加一轮强制纠正。
 EDIT_NUDGE = (
@@ -72,6 +139,30 @@ EDIT_NUDGE = (
     "3) 读工具返回的「校验：…」行，确认目标属性真的变了再说完成。\n"
     "如果这个改动在文件格式里表达不了，就直接说明「表达不了」并给出可选方案，"
     "不许再输出一段假称已修改的文本。"
+)
+
+
+# 诊断回灌：改完文件不等于改对。仓库声明了检查命令（.harness/checks.json）时，
+# 写盘后自动跑一遍，失败就把错误摘要交回去，逼模型在收尾前自己修掉。
+CHECK_NUDGE = (
+    "【系统检查】你刚改动的文件没有通过仓库的自动检查，输出摘要如下：\n"
+    "```\n{digest}\n```\n"
+    "不要解释检查本身，先按报错修：用 read_file 看清相关代码，再用 edit_file 改到检查通过。"
+    "如果确认这条错误与你本次改动无关（本来就有），说明依据后停止。"
+)
+
+
+# 重复工具调用闸：同一调用（name + 参数）连续出现，说明模型在空转，
+# 结果多半被上下文清理抹掉后它以为没执行。这里直接把清单/结果复用并提示它别再调。
+REPEAT_TOOL_NUDGE = (
+    "【系统检查】你把同一个工具调用重复执行了多次（参数完全相同）。"
+    "它的结果已经在上下文里，不要再调用；换参数，或直接依据已有结果回答。"
+)
+# 任务清单提醒：工具结果会被上下文清理抹掉，所以清单每轮按需补回 prompt。
+PLAN_NOTE = (
+    "【当前任务清单】\n{body}\n"
+    "按清单推进：完成一项立刻用 todo_write 标成 completed；"
+    "全部完成后收尾总结，不要再复述清单。"
 )
 
 
@@ -144,11 +235,11 @@ async def run_turn(
     run_id: str = "",
     permission: str = "workspace",
     emit: Callable[[Event], Awaitable[None]] | None = None,
+    trace: Trace | None = None,
+    skills: list[str] | None = None,
 ) -> AsyncIterator[Event]:
     """一次用户输入 → 一串事件。工具循环、最大轮数都在这里。"""
-    provider = get_provider(cfg)
-    opts = build_options(cfg, permission)
-    history = list(messages)
+    trace = trace or Trace(run_id=run_id, session_id=session_id, model=cfg.model)
     # 写工具的会话/运行/权限上下文：改动记录与权限判断都从这里取
     # interactive：有 SSE 连接才算交互式，写盘前才会弹审批（无头跑不给它挂起的机会）
     token = tools.set_context(
@@ -158,7 +249,14 @@ async def run_turn(
         changes=[],
         interactive=emit is not None,
         emit=emit,
+        # 任务清单：todo_write 写这里，loop 每轮据此提醒模型
+        plan=[],
+        # 技能 id：load_skill 只能取这里列出的，工具清单也据此决定露不露
+        skills=list(skills or []),
     )
+    provider = get_provider(cfg)
+    opts = build_options(cfg, permission)
+    history = list(messages)
 
     started = time.perf_counter()
     total = Usage()
@@ -168,23 +266,41 @@ async def run_turn(
     nudged = 0           # 强制纠正轮已用次数（只兜一次，避免死循环）
     weather_nudged = 0   # 实时信息强制取证已用次数
     repeat_nudged = 0    # 重复回答纠正已用次数
+    digits_nudged = 0    # 数字取证纠正已用次数
+    evidence: list[str] = []   # 本轮成功工具输出，供数字取证比对
+    changed: list[str] = []    # 本轮写盘落到的工作区相对路径（检查命令的 when 靠它匹配）
+    checked = False            # 本轮是否已跑过自动检查（每轮只跑一次）
+    plan_msg: ChatMessage | None = None   # 当前任务清单的提醒消息（每轮按需补进 prompt）
+    tool_cache: dict[str, tuple[bool, str]] = {}   # 只读工具结果缓存（按 name+参数）
+    tool_repeats: dict[str, int] = {}              # 每个调用被请求了几次
+    repeat_tool_nudged = False                     # 重复工具调用的纠正只兜一次
     step = 0
 
     while step < cfg.max_steps:
         step += 1
+        round_at = stopwatch()
         prompt = trim(history, cfg.context_window, cfg.max_tokens)
+        # 任务清单每轮补一次：工具结果会被上下文清理抹掉，清单不能跟着消失。
+        # 只加到本次请求的 prompt，不写回 history，避免每轮都长一条。
+        if plan_msg is not None and plan_msg not in prompt:
+            prompt = [*prompt, plan_msg]
         text_parts: list[str] = []
         calls: list[tuple[str, ToolCall]] = []
         failed = False
+        round_finish = ""
+        round_ttft = 0
 
         async for ev in provider.chat_stream(prompt, opts):
             if isinstance(ev, End):
                 finish = ev.reason            # 先记下，循环结束后统一发
+                round_finish = ev.reason
             elif isinstance(ev, Usage):
                 total.prompt_tokens += ev.prompt_tokens
                 total.completion_tokens += ev.completion_tokens
                 if not total.ttft_ms:
                     total.ttft_ms = ev.ttft_ms
+                if not round_ttft:
+                    round_ttft = ev.ttft_ms
             else:
                 if isinstance(ev, TextDelta):
                     text_parts.append(ev.text)
@@ -196,6 +312,18 @@ async def run_turn(
                     finish = "error"
                 yield ev
 
+        trace.add(
+            "model_call",
+            elapsed_ms=since(round_at),
+            input={"round": step, "messages": len(prompt), "tokens": messages_tokens(prompt)},
+            output={
+                "chars": sum(len(t) for t in text_parts),
+                "tool_calls": len(calls),
+                "ttft_ms": round_ttft,
+                "finish": round_finish,
+            },
+        )
+
         if failed or finish == "length":
             break
         if not calls:
@@ -204,6 +332,8 @@ async def run_turn(
             # 这一步是 harness 的兜底，不依赖模型自觉（弱模型几乎必然踩这个坑）。
             if cfg.tools and not wrote and nudged == 0 and _wants_edit(history):
                 nudged += 1
+                trace.add("guard", input={"reason": "edit", "round": step},
+                          output={"action": "retry"})
                 if said:
                     history.append(ChatMessage(role="assistant", content=said))
                     yield TextReset(reason="edit")
@@ -212,6 +342,8 @@ async def run_turn(
             # 实时信息闸：没有成功 fetch 过正文就结束 → 强制再取证一轮。
             if cfg.tools and weather_nudged == 0 and _wants_realtime(history) and not fetched:
                 weather_nudged += 1
+                trace.add("guard", input={"reason": "realtime", "round": step},
+                          output={"action": "retry"})
                 if said:
                     history.append(ChatMessage(role="assistant", content=said))
                     yield TextReset(reason="realtime")
@@ -220,36 +352,122 @@ async def run_turn(
             # 重复回答闸：和上一轮几乎一样 → 要求换策略，不要原样复读。
             if repeat_nudged == 0 and said and _is_repeat(history, said):
                 repeat_nudged += 1
+                trace.add("guard", input={"reason": "repeat", "round": step},
+                          output={"action": "retry"})
                 history.append(ChatMessage(role="assistant", content=said))
                 yield TextReset(reason="repeat")
                 history.append(ChatMessage(role="system", content=REPEAT_NUDGE))
+                continue
+            # 数字取证闸：回答里的具体数字必须有本轮工具输出作依据，不许编造。
+            missing = _unsupported_numbers(said, "\n".join(evidence)) if evidence else []
+            if digits_nudged == 0 and len(missing) >= 2 and len(said) >= 30:
+                digits_nudged += 1
+                trace.add("guard", input={"reason": "digits", "round": step},
+                          output={"action": "retry", "numbers": missing})
+                history.append(ChatMessage(role="assistant", content=said))
+                yield TextReset(reason="digits")
+                history.append(
+                    ChatMessage(
+                        role="system",
+                        content=DIGIT_NUDGE.format(nums="、".join(missing)),
+                    )
+                )
                 continue
             break
 
         last_step = step >= cfg.max_steps
         history.append(_assistant_turn("".join(text_parts), calls))
-        for cid, tc in calls:
-            tools.set_call(cid)
-            ok, out = await tools.call(tc.name, tc.args)
-            if ok and tc.name in tools.WRITE_TOOLS:
-                wrote = True
-            if ok and tc.name == "fetch":
-                fetched = True
-            yield ToolResult(id=cid, ok=ok, content=out)
-            # 写盘工具：把这次改动摘要发出去，前端才知道该刷新哪一块
-            for ch in tools.drain_changes():
-                yield Change(
-                    id=ch["id"],
-                    call_id=cid,
-                    path=ch["path"],
-                    tool=ch["tool"],
-                    added=ch["added"],
-                    removed=ch["removed"],
-                    created=ch["created"],
-                )
-            history.append(
-                ChatMessage(role="tool", content=out, name=tc.name, tool_call_id=cid)
+        # 工具批次：连续的只读调用一起跑（gather），写工具/审批类逐条串行。
+        # 事件仍按调用顺序发，前端看到的是「N 张卡片一起出现、按序出结果」。
+        i = 0
+        while i < len(calls):
+            j = i + 1
+            if _parallel_safe(calls[i][1].name):
+                while (
+                    j < len(calls)
+                    and j - i < PARALLEL_MAX
+                    and _parallel_safe(calls[j][1].name)
+                ):
+                    j += 1
+            group = calls[i:j]
+            # tool_call 事件在流式转发阶段已经发过了，这里只负责执行与回填结果
+            outcomes = await asyncio.gather(
+                *[_run_tool(cid, tc, tool_cache, tool_repeats) for cid, tc in group]
             )
+            for (cid, tc), (ok, out, cost) in zip(group, outcomes):
+                trace.add(
+                    "tool_call",
+                    elapsed_ms=cost,
+                    input={"name": tc.name, "args": clip(tc.args, ARGS_CLIP)},
+                    output={"ok": ok, "result": clip(out, RESULT_CLIP)},
+                )
+                if ok and tc.name in tools.WRITE_TOOLS:
+                    wrote = True
+                if ok and tc.name == "fetch":
+                    fetched = True
+                # search 在天气意图下会代抓正文：算作已取证，实时取证闸不再追加一轮
+                if ok and tools.EMBEDDED_FETCH_MARK in out:
+                    fetched = True
+                if ok and out:
+                    evidence.append(out)
+                yield ToolResult(id=cid, ok=ok, content=out)
+                # 写盘工具：把这次改动摘要发出去，前端才知道该刷新哪一块
+                for ch in tools.drain_changes():
+                    changed.append(ch["path"])
+                    yield Change(
+                        id=ch["id"],
+                        call_id=cid,
+                        path=ch["path"],
+                        tool=ch["tool"],
+                        added=ch["added"],
+                        removed=ch["removed"],
+                        created=ch["created"],
+                    )
+                history.append(
+                    ChatMessage(role="tool", content=out, name=tc.name, tool_call_id=cid)
+                )
+                # 任务清单：todo_write 成功后推整份清单给前端，并准备下一轮的提醒
+                if ok and tc.name == "todo_write":
+                    items = tools.current_plan()
+                    if items:
+                        plan_msg = ChatMessage(
+                            role="system", content=PLAN_NOTE.format(body=tools.render_plan(items))
+                        )
+                        trace.add("plan", input={"round": step, "items": len(items)},
+                                  output={"items": items})
+                        yield PlanEvent(items=items)
+            i = j
+        # 重复工具调用：出现第二次就提醒一次，别让弱模型把步数全耗在同一个调用上
+        if not repeat_tool_nudged and max(tool_repeats.values(), default=0) >= 2:
+            repeat_tool_nudged = True
+            trace.add("guard", input={"reason": "repeat_tool", "round": step},
+                      output={"action": "retry"})
+            history.append(ChatMessage(role="system", content=REPEAT_TOOL_NUDGE))
+        # 诊断回灌：本轮真的写了文件 → 跑一次仓库声明的检查命令。
+        # 每轮只跑一次（避免「改-查-改-查」耗光步数），只读权限下不执行。
+        if wrote and not checked and permission != "readonly":
+            checked = True
+            items = checks.discover(changed)
+            if items:
+                check_at = stopwatch()
+                ok_all, digest, runs = await checks.run(items)
+                trace.add(
+                    "checks",
+                    elapsed_ms=since(check_at),
+                    input={
+                        "changed": list(dict.fromkeys(changed))[:20],
+                        "commands": [f"{c.cmd} (cwd={c.cwd})" for c in items],
+                        "source": items[0].source,
+                    },
+                    output={"ok": ok_all, "digest": digest, "runs": runs},
+                )
+                if not ok_all and not last_step:
+                    trace.add("guard", input={"reason": "checks", "round": step},
+                              output={"action": "retry"})
+                    history.append(
+                        ChatMessage(role="system", content=CHECK_NUDGE.format(digest=digest))
+                    )
+                    continue
         if last_step:
             # 最后一步也把工具跑完再收：否则前端会留下一条只有调用、没有结果的卡片
             finish = "tool_limit"
