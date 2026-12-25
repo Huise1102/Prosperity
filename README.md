@@ -25,12 +25,14 @@ backend/            FastAPI + 事件流 + SQLite
   app/providers/    ollama_native / openai_compat / think_split
   app/agent/        上下文预算、工具注册表（tools.py）、ReAct 循环（loop.py）、@ 引用（mentions.py）
                     自动检查回灌（checks.py）、命令白名单（allowlist.py）、执行轨迹（trace.py）、技能（skills.py）、MCP 接入（mcp.py）
-  app/api/          health / models / sessions / chat(SSE) / tools / fs(文件管理)
+  app/api/          health / models / sessions / chat(SSE) / tools / fs(文件管理) / preferences(偏好) / approvals
+  app/cli.py        命令行入口（第四种外壳，连同一个后端）
 frontend/           Vite + React + TS（无第三方 UI 库）
-  src/components/   会话、输入框、消息、设置、文件树（FileTree）、预览（Preview）、顶栏菜单
+  src/components/   会话、输入框、消息（含任务清单卡片与 Trace 弹窗）、设置、文件树（FileTree）、预览（Preview）、顶栏菜单
 models.yaml         模型清单（默认模板，加后端 = 加 YAML）
 data/models.user.yaml  用户在设置页图形化增删改后的覆盖层（自动生成，被 gitignore；删掉即回到模板默认）
-scripts/            隧道、冒烟测试
+.harness/           仓库自声明配置：checks.json（自动检查命令）、allow.json（命令与 MCP 工具白名单）
+scripts/            隧道、冒烟测试、金标集评测（eval.py）
 harness方案.md      设计与里程碑
 ```
 
@@ -122,14 +124,16 @@ AUTODL_MODEL_NAME=qwen3-30b-a3b
 
 ## 工具调用（M3 ReAct）
 
-`backend/app/agent/tools.py` 里注册了十二个自研工具：检索侧 `glob`（按路径模式找文件，支持 `**`）、`grep`（正则搜内容，返回「文件:行号: 内容」，自动跳过 `.git` / `node_modules` / `.venv`）；读侧 `now`（当前时间）、`calc`（纯算术表达式）、`list_dir`、`read_file`；写侧 `write_file`（整份覆盖/新建）、`edit_file`（str_replace，old 必须唯一命中）、`run_shell`（执行命令）；联网侧 `search`（检索）、`fetch`（抓正文）；以及 `load_skill`（按需读取已启用技能的完整规范，技能正文不再整份注入）。路径全部锁在工作区内，拒绝 `.env` / `.git` / `.venv` / `node_modules`。加工具就是加一个 `@tool` 装饰的 async 函数，`loop.py` 不认识任何具体工具。
+`backend/app/agent/tools.py` 里注册了十三个自研工具：检索侧 `glob`（按路径模式找文件，支持 `**`）、`grep`（正则搜内容，返回「文件:行号: 内容」，自动跳过 `.git` / `node_modules` / `.venv`）；读侧 `now`（当前时间）、`calc`（纯算术表达式）、`list_dir`、`read_file`（支持 `paths` 一次读多个文件，单文件配额 1800 字，比分多次调用省一轮）；写侧 `write_file`（整份覆盖/新建）、`edit_file`（str_replace，old 必须唯一命中）、`run_shell`（执行命令）；联网侧 `search`（检索）、`fetch`（抓正文）；协作侧 `todo_write`（维护任务清单）、`load_skill`（按需读取已启用技能的完整规范，技能正文不再整份注入）。路径全部锁在工作区内，拒绝 `.env` / `.git` / `.venv` / `node_modules`。加工具就是加一个 `@tool` 装饰的 async 函数，`loop.py` 不认识任何具体工具。
+
+**任务清单**：多步骤任务里模型会调 `todo_write` 维护一份三态清单（待办 / 进行中 / 已完成）。清单落库并跨轮注入（压缩摘要把旧消息压掉了也不丢），界面上是一张「已完成 N/M」的卡片；每轮还会把清单补进 prompt，因为工具结果只保留最近 1 条，`todo_write` 的返回值迟早会被上下文清理抹掉。
 
 除了自研工具，`data/mcp.yaml` 里声明的 MCP server 会在启动时以 stdio 拉起，工具按 `mcp__<server>__<tool>` 注册进同一张表（见 `agent/mcp.py`），调用走同一套超时/截断/异常闸。MCP 工具也算「会动外部状态」：只读档下既不暴露也不执行，工作区内修改档下每次调用都要你点一次同意（参数就是审批预览），完全访问档才直通。
 
 机制：
 
 ```
-模型返回 tool_calls → 逐个执行（12s 超时、4000 字截断、异常翻成文本）
+模型返回 tool_calls → 逐个执行（同批只读调用并发，写类串行；12s 超时、4000 字截断、异常翻成文本）
   → SSE 推 tool_call / tool_result 事件（前端渲染成卡片）
   → 结果作为 role=tool 消息回填，连同上一轮 assistant(tool_calls) 一起重发
   → 最多 max_steps 轮（默认 4），用尽时 end.reason=tool_limit
@@ -154,6 +158,13 @@ AUTODL_MODEL_NAME=qwen3-30b-a3b
 
 权限来自设置页（只读 / 工作区内修改 / 完全访问），随 `/api/chat` 的 `permission` 字段带上来。
 这是**本地自用工具**的取舍：校验放在后端执行点，但档位由前端声明——别把它当多租户的鉴权。
+
+这一层还有两个「不靠模型自觉」的机制：
+
+- **六道守卫闸**：改动未落盘、实时信息未取证、回答与上轮重复、数字缺少正文依据、工具调用重复、自动检查未通过。
+  前四道在整轮结束时兜（各只兜一次，避免死循环），第五道在执行层直接去重，第六道跑仓库声明的检查并回灌报错；
+- **并发与去重**：同批连续的只读调用 `gather` 并发（上限 4），写工具 / MCP / 清单串行且按序落盘；
+  同一 `name+参数` 的只读调用直接复用上次结果，重复超过 3 次停止执行——实测把一次「读取空转 51 轮」压到 2 轮。
 
 已知边界：工具调用本身仍不落库（刷新后卡片消失，文字还在）；`run_shell` 有逐次审批 + 白名单，
 但没有沙箱隔离（命令直接落在宿主 shell）；批量编辑还没做，大范围重构仍要多次 `edit_file` 往返。
@@ -235,6 +246,12 @@ harness 不是聊天框：模型得能看见你的仓库，你也得能看见它
   ["python -m pytest", "pnpm exec tsc", "/^pnpm (run )?\\w+$/"]
   ```
 
+  MCP 工具也可以免逐次审批（只认精确名或正则，**不支持前缀**——一条 `mcp__` 会放过整个 server）：
+
+  ```json
+  {"commands": ["python -m pytest"], "tools": ["mcp__fs__read_text_file", "/^mcp__fs__read_.*$/"]}
+  ```
+
   普通字符串按「前缀 + 词边界」匹配，`/…/` 包起来按正则 fullmatch；
   带 `&&` `||` `|` `;` `<` `>`、反引号、`$(`、换行的复合命令一律不命中——免审批只覆盖「一条简单命令」。
 
@@ -269,6 +286,19 @@ harness 不是聊天框：模型得能看见你的仓库，你也得能看见它
 .\scripts\smoke.ps1          # 三层连通性（Ollama / AutoDL / API）
 cd backend; ..\.venv\Scripts\python.exe -m pytest -q
 ```
+
+## 金标集冒烟评测
+
+比冒烟更进一步：5 条固定问题跑真模型，断言「用没用对工具、轮数有没有超标、答案里有没有关键内容」，
+并打印轮数 / 入出 token / 首字 / 耗时的表格——改造前后可以直接对比。它不替代人工评估，只负责发现退步。
+
+```powershell
+cd backend
+..\.venv\Scripts\python.exe ..\scripts\eval.py              # 5/5 通过算正常
+..\.venv\Scripts\python.exe ..\scripts\eval.py --only batch_read --skip weather
+```
+
+退出码 `0` 全通过、`1` 有失败、`2` 连不上后端。用例定义在脚本顶部的 `CASES`，加一条就是加个 dict。
 
 ## 桌面版（Electron）
 
@@ -406,6 +436,15 @@ $env:JAVA_HOME="<JDK21 路径>"; $env:ANDROID_HOME="$env:LOCALAPPDATA\Android\Sd
 
 实现见 `backend/app/agent/checks.py`，接入点在 `loop.py` 的工具批次之后。
 
-## 后续（见 harness方案.md）
+## 后续
 
-M3（工具 + ReAct）、Trace（`/api/chat` 的 `trace` 事件 + 前端弹窗 + 落库回读）都已落地。下一步 M4：`/v1/chat/completions` 对外 + 金标集回归；工具调用落库（刷新会话保留卡片）也算 M4 的顺手活。
+已落地：M3（工具 + ReAct）、Trace（`trace` 事件 + 前端弹窗 + 落库回读）、诊断回灌、CLI、任务清单、并行工具调用、批量读取、金标集冒烟。
+
+还欠的大块（详见《Harness能力对比报告.md》第五节）：
+
+- **沙箱执行**：命令仍落在宿主 shell，没有容器或只读挂载；
+- **子代理**：探索型任务无法隔离上下文；
+- **批量编辑**：只有单点 `edit_file`，大范围重构要多次往返；
+- **计划模式开关**：清单可用，但缺「先只读规划、人工确认后再执行」；
+- **评测纵深**：5 条冒烟够发现退步，缺基线快照与趋势；
+- 顺手活：工具调用落库（刷新会话保留卡片）、`/v1/chat/completions` 对外。
