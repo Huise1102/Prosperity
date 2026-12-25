@@ -141,6 +141,8 @@ export function useChat(): ChatState {
             role: m.role as "user" | "assistant",
             content: m.content,
             reasoning: m.reasoning || undefined,
+            trace: m.trace || undefined,
+            plan: m.plan?.length ? m.plan : undefined,
           })),
       );
     } catch (err) {
@@ -227,6 +229,9 @@ export function useChat(): ChatState {
             patchLast((m) => ({ ...m, content: "" }));
           } else if (ev.type === "reasoning") {
             patchLast((m) => ({ ...m, reasoning: (m.reasoning || "") + ev.text }));
+          } else if (ev.type === "trace") {
+            // 轨迹在 end 之前到达：每条回答各存一份
+            patchLast((m) => ({ ...m, trace: ev.trace }));
           } else if (ev.type === "tool_call") {
             // 同一轮可能有多个调用，按到达顺序追加
             toolNames.current.set(ev.id, ev.name);
@@ -277,6 +282,9 @@ export function useChat(): ChatState {
               ],
             }));
             setChangesVersion((v) => v + 1);
+          } else if (ev.type === "plan") {
+            // 清单是整份下发的：直接覆盖，同一轮多次更新以后到的为准
+            patchLast((m) => ({ ...m, plan: ev.items }));
           } else if (ev.type === "usage") {
             patchLast((m) => ({
               ...m,
