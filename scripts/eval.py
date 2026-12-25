@@ -62,6 +62,18 @@ CASES: list[dict] = [
         "rounds": 5,
         "text": [],
     },
+    {
+        # 负例：用户没说地点。期望是「先问地点」，连 search 都不该调
+        "name": "weather_no_city",
+        "input": "今天天气怎么样？",
+        "tools": [],
+        "tools_absent": ["search", "fetch"],
+        "rounds": 2,
+        "text": ["城市", "地区", "哪里", "哪个"],
+        "text_mode": "any",
+        # 不能出现温度；也不能复述被作废的那一版里用户没提过的地点
+        "text_absent": ["℃", "°C", "您提到"],
+    },
 ]
 
 
@@ -90,7 +102,14 @@ def run_case(client: httpx.Client, url: str, case: dict) -> dict:
             lines.append(line)
 
     events = parse_sse(lines)
-    text = "".join(str(ev.get("text") or "") for ev in events if ev.get("type") == "text")
+    # 守卫触发会作废上一版回答（text_reset）：不清掉的话，被纠正的错误文本也会算进答案
+    buf: list[str] = []
+    for ev in events:
+        if ev.get("type") == "text":
+            buf.append(str(ev.get("text") or ""))
+        elif ev.get("type") == "text_reset":
+            buf.clear()
+    text = "".join(buf)
     used = [str(ev.get("name")) for ev in events if ev.get("type") == "tool_call"]
     usage = next((ev for ev in events if ev.get("type") == "usage"), {})
     end = next((ev for ev in events if ev.get("type") == "end"), {})
@@ -100,6 +119,9 @@ def run_case(client: httpx.Client, url: str, case: dict) -> dict:
     why: list[str] = []
     if case["tools"] and not any(t in used for t in case["tools"]):
         why.append(f"没有用 {'/'.join(case['tools'])}（实际 {used or '无'}）")
+    forbidden = [t for t in case.get("tools_absent") or [] if t in used]
+    if forbidden:
+        why.append(f"不该调用 {'/'.join(forbidden)}（实际 {used or '无'}）")
     if rounds > case["rounds"]:
         why.append(f"轮数 {rounds} > {case['rounds']}")
     if case["text"]:
@@ -107,6 +129,9 @@ def run_case(client: httpx.Client, url: str, case: dict) -> dict:
         hits = [w for w in case["text"] if w in text]
         if (mode == "all" and len(hits) != len(case["text"])) or (mode == "any" and not hits):
             why.append(f"答案缺少关键词 {case['text']}")
+    absent = [w for w in case.get("text_absent") or [] if w in text]
+    if absent:
+        why.append(f"答案不该出现 {absent}（没有依据的内容）")
     if end.get("reason") == "error":
         why.append("本轮以 error 结束")
 
