@@ -16,6 +16,8 @@ const SMOKE_OUT = process.env.HARNESS_SMOKE_OUT || path.join(ROOT, ".screenshots
 const ICON = path.join(__dirname, "build", "icon-256.png");
 
 let backend = null;
+// 复用了外部已在跑的后端（手动 uvicorn / 上一次没退干净）：退出时不由本窗口收掉
+let externalBackend = false;
 let win = null;
 let quitting = false;
 
@@ -334,7 +336,14 @@ if (!app.requestSingleInstanceLock()) {
     // 让任务栏把窗口归到这个 AppID 下，图标才不会显示成 electron 默认图标
     app.setAppUserModelId("com.prosperity.harness");
     buildMenu();
-    startBackend();
+    // 端口上已经有健康的后端（手动起的 uvicorn、或上次异常退出残留）就直接复用：
+    // 否则再 spawn 一个只会抢同一个端口、然后弹「后端已退出」。
+    if (await healthCheck()) {
+      externalBackend = true;
+      console.log(`[backend] 复用已在 ${PORT} 运行的后端（退出窗口不会停它）`);
+    } else {
+      startBackend();
+    }
     await createWindow();
 
     app.on("activate", () => {
