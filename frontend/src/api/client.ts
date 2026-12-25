@@ -454,6 +454,15 @@ export async function fetchWorkspace(): Promise<WorkspaceInfo> {
   return json("/api/fs/info");
 }
 
+/** 切换工作区：换一个目录继续干活，工具与文件树都跟着换根 */
+export async function switchWorkspace(path: string): Promise<WorkspaceInfo> {
+  return json("/api/fs/workspace", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path }),
+  });
+}
+
 export async function fetchTree(path = "", showHidden = false): Promise<FsTree> {
   const qs = new URLSearchParams({ path });
   if (showHidden) qs.set("show_hidden", "true");
