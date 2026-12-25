@@ -21,6 +21,9 @@ from .store.db import init_store
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # 上次切过的工作区要先恢复，否则启动后又退回仓库根
+    from .core import workspace as workspace_mod
+    workspace_mod.load_state()
     settings = load_settings()
     init_store(settings.db_path)
     # 接入 MCP server 的工具（可失败，不阻塞启动）
