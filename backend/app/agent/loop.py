@@ -613,6 +613,12 @@ async def run_turn(
             trace.add("guard", input={"reason": "repeat_tool", "round": step},
                       output={"action": "retry"})
             history.append(ChatMessage(role="system", content=REPEAT_TOOL_NUDGE))
+        # 命令过长：把「先 write_file 再 run_shell 文件名」这条正确做法直接推给它
+        if oversized and oversize_nudged == 0:
+            oversize_nudged += 1
+            trace.add("guard", input={"reason": "oversize", "round": step},
+                      output={"action": "retry"})
+            history.append(ChatMessage(role="system", content=OVERSIZE_NUDGE))
         # 诊断回灌：本轮真的写了文件 → 跑一次仓库声明的检查命令。
         # 每轮只跑一次（避免「改-查-改-查」耗光步数），只读权限下不执行。
         if wrote and not checked and permission != "readonly":
