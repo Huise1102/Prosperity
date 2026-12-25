@@ -389,6 +389,8 @@ async def run_turn(
     wrote = False        # 本轮有没有写工具真正成功
     fetched = False      # 本轮有没有成功抓到网页正文
     nudged = 0           # 强制纠正轮已用次数（只兜一次，避免死循环）
+    create_nudged = 0    # 新建产出物未落盘的纠正已用次数
+    oversize_nudged = 0  # run_shell 命令过长的纠正已用次数
     weather_nudged = 0   # 实时信息强制取证已用次数
     repeat_nudged = 0    # 重复回答纠正已用次数
     digits_nudged = 0    # 数字取证纠正已用次数
@@ -464,6 +466,20 @@ async def run_turn(
                     history.append(ChatMessage(role="assistant", content=said))
                     yield TextReset(reason="edit")
                 history.append(ChatMessage(role="system", content=EDIT_NUDGE))
+                continue
+            # 新建闸：要「写一个程序/脚本/页面」，却只在回复里贴了代码（带代码块）→ 要求落盘。
+            # 和改动闸分开计数：一个管改已有文件，一个管从零创建。
+            if (
+                cfg.tools and not wrote and create_nudged == 0
+                and "```" in said and _wants_create(history)
+            ):
+                create_nudged += 1
+                trace.add("guard", input={"reason": "create", "round": step},
+                          output={"action": "retry", "chars": len(said)})
+                if said:
+                    history.append(ChatMessage(role="assistant", content=said))
+                    yield TextReset(reason="create")
+                history.append(ChatMessage(role="system", content=CREATE_NUDGE))
                 continue
             # 实时信息闸：没有成功 fetch 过正文就结束 → 强制再取证一轮。
             # 但在向用户追问缺失参数（如「你是哪个城市」）时不能触发：
