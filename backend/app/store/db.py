@@ -82,6 +82,17 @@ class Store:
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(SCHEMA)
         self._conn.commit()
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """老库补列。trace 是后加的字段，整表迁移没必要，缺了就 ALTER 一下。"""
+        with self._lock:
+            cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(messages)")}
+            if "trace" not in cols:
+                self._conn.execute("ALTER TABLE messages ADD COLUMN trace TEXT NOT NULL DEFAULT ''")
+            if "plan" not in cols:
+                self._conn.execute("ALTER TABLE messages ADD COLUMN plan TEXT NOT NULL DEFAULT ''")
+            self._conn.commit()
 
     # ── 会话 ──────────────────────────────────────────────
     def create_session(self, title: str, model_id: str) -> dict[str, Any]:
@@ -136,26 +147,42 @@ class Store:
 
     # ── 消息 ──────────────────────────────────────────────
     def add_message(self, session_id: str, role: str, content: str,
-                    reasoning: str = "", model_id: str = "") -> None:
+                    reasoning: str = "", model_id: str = "",
+                    trace: str = "", plan: str = "") -> int:
         with self._lock:
-            self._conn.execute(
-                "INSERT INTO messages(session_id,role,content,reasoning,model_id,created_at) "
-                "VALUES(?,?,?,?,?,?)",
-                (session_id, role, content, reasoning, model_id, time.time()),
+            cur = self._conn.execute(
+                "INSERT INTO messages(session_id,role,content,reasoning,model_id,trace,plan,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (session_id, role, content, reasoning, model_id, trace, plan, time.time()),
             )
             self._conn.execute(
                 "UPDATE sessions SET updated_at=? WHERE id=?", (time.time(), session_id)
             )
             self._conn.commit()
+        return int(cur.lastrowid or 0)
 
     def messages(self, session_id: str) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id,role,content,reasoning,model_id,created_at FROM messages "
+                "SELECT id,role,content,reasoning,model_id,trace,plan,created_at FROM messages "
                 "WHERE session_id=? ORDER BY id",
                 (session_id,),
             ).fetchall()
-        return [dict(r) for r in rows]
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            raw = item.get("trace") or ""
+            try:
+                item["trace"] = json.loads(raw) if raw else None
+            except ValueError:
+                item["trace"] = None       # 坏数据不该让整个会话打不开
+            raw_plan = item.get("plan") or ""
+            try:
+                item["plan"] = json.loads(raw_plan) if raw_plan else None
+            except ValueError:
+                item["plan"] = None
+            out.append(item)
+        return out
 
     # ── 历史摘要（P1 自动压缩）────────────────────────────
     def get_summary(self, session_id: str) -> dict[str, Any] | None:
