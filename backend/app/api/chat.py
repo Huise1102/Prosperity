@@ -12,8 +12,10 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from ..agent import approvals, compact, mentions, skills
+from ..agent import approvals, compact, mentions, preferences, skills, tools
+from ..agent.context import messages_tokens
 from ..agent.loop import run_turn
+from ..agent.trace import Trace, clip
 from ..core.config import ConfigError, load_settings
 from ..core.events import (
     SSE_HEADERS,
@@ -21,12 +23,14 @@ from ..core.events import (
     ErrorEvent,
     Event,
     PING,
+    PlanEvent,
     ReasoningDelta,
     Start,
     TextDelta,
     TextReset,
     ToolCall,
     ToolResult,
+    TraceEvent,
     Usage,
     encode,
 )
@@ -82,6 +86,8 @@ async def chat(req: ChatRequest) -> StreamingResponse:
         store.touch_session(session_id)
 
     history = store.messages(session_id)
+    # 上一轮留下的任务清单：在压缩过滤之前取，免得摘要把清单一起吃掉
+    last_plan = next((m["plan"] for m in reversed(history) if m.get("plan")), None)
     store.add_message(session_id, "user", req.input, model_id=cfg.id)
 
     # P1：已有摘要时只回放摘要之后的消息；接近预算时把更早的历史压成摘要并落库。
@@ -105,6 +111,11 @@ async def chat(req: ChatRequest) -> StreamingResponse:
     messages: list[ChatMessage] = []
     if cfg.system_prompt:
         messages.append(ChatMessage(role="system", content=cfg.system_prompt))
+    # 偏好：AGENTS.md（项目规则）+ data/harness.md（用户偏好），每轮都注入。
+    # ReAct 各步复用同一份 messages，所以模型调用工具前也能读到这两份约定。
+    pref_block, pref_sources = preferences.build()
+    if pref_block:
+        messages.append(ChatMessage(role="system", content=pref_block))
     # 开了工具的模型，注入「联网核实」铁律：实时信息必须查、追问也要重新核实，
     # 避免模型用训练记忆或上轮旧结论编造（尤其天气/新闻/股价这类时效性内容）。
     if cfg.tools:
@@ -112,14 +123,10 @@ async def chat(req: ChatRequest) -> StreamingResponse:
             ChatMessage(
                 role="system",
                 content=(
-                    "你拥有联网工具（search 检索 + fetch 抓取网页正文）。铁律：\n"
-                    "1. 天气、新闻、股价、实时事件、最新数据等时效性内容，必须用 search/fetch "
-                    "联网核实后再回答，禁止凭训练记忆或猜测编造。\n"
-                    "2. 用户追问（如「那今天下雪吗」「换成 X 城市呢」）时，关键参数变了就重新 "
-                    "search/fetch 核实，不要沿用上一轮的旧结论。\n"
-                    "3. 拿到的数据要和用户问的城市、时间严格对齐；若发现不一致，先纠正再回答。\n"
-                    "4. 多主题并行时，优先承接用户最近一个未完成的任务；"
-                    "「给我结果」这类指代不明的追问，先判断最近的任务，确实无法判断就先反问。"
+                    "【联网铁律】天气、新闻、股价、最新数据等时效信息，必须 search 后再 fetch "
+                    "读正文，禁止凭记忆或猜测编造；追问时关键参数变了就重新核实，"
+                    "数据要和用户问的城市、时间严格对齐；"
+                    "多任务并行先接最近一个未完成的任务，「给我结果」这类指代不明先反问。"
                 ),
             )
         )
@@ -129,23 +136,18 @@ async def chat(req: ChatRequest) -> StreamingResponse:
             ChatMessage(
                 role="system",
                 content=(
-                    "【文件与改动铁律】违反任一条都算失败，\n"
-                    "1. 只改用户点名的属性。没点名的（字号、标题层级、颜色、其他段落）一律不动。\n"
-                    "2. 改文件前必须先 read_file 取当前真实内容。不许拿上一轮的记忆、也不许拿"
-                    "自己总结里的文字去匹配 old；匹配不上就重读，不要猜。\n"
-                    "3. 工具返回「+0 −0」「内容与要写入的一致」「找不到这段文本」都等于这次修改失败。"
-                    "此时禁止说「已完成/已生效」，必须换做法，或如实告诉用户没做成。\n"
-                    "4. 目标属性在该文件格式里表达不了时（例如 .md 里没有字号/字体/颜色，"
-                    "只有标题层级 `#` 和加粗 `**`），先说明「这个文件里表达不了」，"
-                    "给 1-2 个可选项让用户选，不许用近似改动顶替。\n"
-                    "5. 改完必须读工具返回的「校验：…」行，确认目标属性确实变了再回复用户。"
-                    "校验里出现「有标题不再是标题」= 你改坏了，必须改回来。"
-                    "Markdown 里给标题加粗要写成 `# **标题文字**`（`#` 留在行首），"
-                    "写成 `**# 标题**` 会让这行不再是标题。\n"
-                    "6. 不许用「请稍等/我马上改」这类没有工具调用的空承诺结束一轮；"
-                    "要么给出结果，要么说明还缺什么。\n"
-                    "7. 单纯的文字改写/替换任务不要调用任何文件工具，也不要先重复原文；"
-                    "只输出改写后的最终结果。"
+                    "【改动铁律】违反任一条都算失败：\n"
+                    "1. 只改用户点名的属性，没点名的一律不动。\n"
+                    "2. 改前必须 read_file 取当前内容；不许凭记忆或自己的总结匹配 old，"
+                    "匹配不上就重读。\n"
+                    "3. 工具返回「+0 −0」「内容一致」「找不到这段文本」= 这次没改成，"
+                    "禁止说已完成，换做法或如实说明。\n"
+                    "4. 文件格式表达不了该属性（.md 没有字号/字体/颜色）时，先说明并给 1-2 个"
+                    "可选项，不许用近似改动顶替。\n"
+                    "5. 改完读「校验：…」行确认目标属性变了；出现「有标题不再是标题」= 改坏了，"
+                    "必须改回（标题加粗写 `# **标题**`，`#` 留在行首）。\n"
+                    "6. 不许用「请稍等」这类没有工具调用的空承诺结束一轮。\n"
+                    "7. 纯文字改写任务不调文件工具，也不要先重复原文，只输出结果。"
                 ),
             )
         )
@@ -162,15 +164,29 @@ async def chat(req: ChatRequest) -> StreamingResponse:
                 ),
             )
         )
+    if last_plan:
+        messages.append(
+            ChatMessage(
+                role="system",
+                content=(
+                    "【任务清单（上一轮留下的）】\n"
+                    + tools.render_plan(list(last_plan))
+                    + "\n没完成就接着推进：完成一项立刻用 todo_write 更新状态；"
+                    "用户换了目标就重写清单，别沿用旧目标。"
+                ),
+            )
+        )
     for m in history:
         messages.append(ChatMessage(role=m["role"], content=m["content"]))
     # 工具轨迹回放：历史里只有 user/assistant 文本，模型跨轮次会「记得自己改过」
     # 却拿不出任何证据。注回最近几条工具摘要，让「已做过什么」在下一轮可见。
     if cfg.tools:
-        logs = store.tool_logs(session_id, 8)
+        logs = store.tool_logs(session_id, 5)
         if logs:
+            # 回放只是让模型知道「做过什么」，不进原文：它跟着每一轮重发，越短越好
             lines = [
-                f"- {lg['name']}({lg['args']}) → {'ok' if lg['ok'] else '失败'}：{lg['result']}"
+                f"- {lg['name']}({clip(lg['args'], 120)}) → "
+                f"{'ok' if lg['ok'] else '失败'}：{clip(lg['result'], 120)}"
                 for lg in logs
             ]
             messages.append(
@@ -184,8 +200,13 @@ async def chat(req: ChatRequest) -> StreamingResponse:
                     ),
                 )
             )
-    # 技能：设置页勾选的长期指令，只影响本次请求（与 @ 引用一样不落库）
-    skill_block = skills.build_block(req.skills)
+    # 技能：设置页勾选的长期指令，只影响本次请求（与 @ 引用一样不落库）。
+    # 有工具时只下发「id + 描述」菜单，正文由 load_skill 按需拉取；
+    # 没开工具的模型没法自己加载，退回整份注入保底。
+    skill_on_demand = bool(cfg.tools and req.skills)
+    skill_block = (
+        skills.menu(req.skills) if skill_on_demand else skills.build_block(req.skills)
+    )
     if skill_block:
         messages.append(ChatMessage(role="system", content=skill_block))
     if context_block:
@@ -196,6 +217,26 @@ async def chat(req: ChatRequest) -> StreamingResponse:
     cancel = asyncio.Event()
     _cancels[run_id] = cancel
 
+    # 执行轨迹：先记下本轮上下文装配的结果，后续由 loop 往同一个对象里追加节点
+    trace = Trace(run_id=run_id, session_id=session_id, message=req.input, model=cfg.model)
+    trace.add(
+        "context",
+        input={
+            "history": len(history),
+            "summary": bool(summary_text),
+            "compacted": bool(new_upto),
+            "preferences": [p["path"] for p in pref_sources],
+            "skill_ids": req.skills,
+            "skill_mode": "on_demand" if skill_on_demand else ("inline" if req.skills else "none"),
+            "mentions": context_files,
+        },
+        output={
+            "messages": len(messages),
+            "system_chars": sum(len(m.content) for m in messages if m.role == "system"),
+            "tokens": messages_tokens(messages),
+        },
+    )
+
     async def generator():
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
@@ -204,6 +245,9 @@ async def chat(req: ChatRequest) -> StreamingResponse:
         error_text = ""
         session_out = session_id
         pending_calls: dict[str, tuple[str, str]] = {}
+        trace_data: dict | None = None
+        # 清单默认沿用上一轮的：这一轮没动清单，也要把状态继续存给下一轮
+        plan_out: list[dict[str, str]] = list(last_plan or [])
 
         yield encode(Start(run_id=run_id, model_id=cfg.id, model=cfg.model))
         queue: asyncio.Queue[Event | None] = asyncio.Queue()
@@ -221,6 +265,8 @@ async def chat(req: ChatRequest) -> StreamingResponse:
                     run_id=run_id,
                     permission=req.permission,
                     emit=emit,
+                    trace=trace,
+                    skills=req.skills,
                 ):
                     await queue.put(item)
             except asyncio.CancelledError:
@@ -270,15 +316,25 @@ async def chat(req: ChatRequest) -> StreamingResponse:
                         )
                     except Exception:
                         pass          # 记轨迹失败不能影响这次回答
+                elif isinstance(event, PlanEvent):
+                    plan_out = event.items
                 elif isinstance(event, End):
                     finish = event.reason
                 elif isinstance(event, ErrorEvent):
                     finish = "error"
                     error_text = f"{event.message} {event.detail}".strip()
 
-                yield encode(event)
                 if isinstance(event, (End, ErrorEvent)):
+                    # 轨迹紧贴结束事件发：节点已记完，前端先存档再收尾
+                    trace_data = trace.snapshot(
+                        finish=event.reason if isinstance(event, End) else "error",
+                        elapsed_ms=event.elapsed_ms if isinstance(event, End) else 0,
+                        usage=usage,
+                    )
+                    yield encode(TraceEvent(trace=trace_data))
+                    yield encode(event)
                     break
+                yield encode(event)
         finally:
             task.cancel()
             approvals.cancel_run(run_id)      # 挂起的审批按拒绝收掉，别让协程悬着
@@ -287,8 +343,16 @@ async def chat(req: ChatRequest) -> StreamingResponse:
             try:
                 text = "".join(text_parts)
                 reasoning = "".join(reasoning_parts)
+                # 中途断开时没有结束事件，也就没有快照：这里补一份，历史里仍能看轨迹
+                snapshot = trace_data or trace.snapshot(
+                    finish=finish, usage=usage
+                )
                 if text or reasoning:
-                    store.add_message(session_out, "assistant", text, reasoning, cfg.id)
+                    store.add_message(
+                        session_out, "assistant", text, reasoning, cfg.id,
+                        trace=json.dumps(snapshot, ensure_ascii=False),
+                        plan=json.dumps(plan_out, ensure_ascii=False) if plan_out else "",
+                    )
                 store.add_run(
                     session_out,
                     cfg.id,
@@ -310,6 +374,8 @@ async def chat(req: ChatRequest) -> StreamingResponse:
             "X-Session-Id": session_id,
             # 这次实际注入了哪些文件（ASCII 安全，前端以后要展示也能直接用）
             "X-Context-Files": json.dumps(context_files) if context_files else "[]",
+            # 本轮注入的偏好文件：路径 + 字符数，供前端展示「为什么模型照/没照做」
+            "X-Preference-Files": json.dumps(pref_sources, ensure_ascii=True),
         },
     )
 
