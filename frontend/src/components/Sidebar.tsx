@@ -18,6 +18,7 @@ interface Props {
   onDelete: (id: string) => void;
   onOpenFile: (path: string) => void;
   onOpenSettings: () => void;
+  onWorkspaceSwitched?: () => void;
   className?: string;
 }
 
@@ -45,6 +46,7 @@ export function Sidebar({
   onDelete,
   onOpenFile,
   onOpenSettings,
+  onWorkspaceSwitched,
   className,
 }: Props) {
   const now = Date.now() / 1000;
@@ -136,6 +138,7 @@ export function Sidebar({
           activePath={activePath}
           refreshKey={fsRefreshKey}
           onOpen={onOpenFile}
+          onWorkspaceSwitched={onWorkspaceSwitched}
         />
       )}
 
