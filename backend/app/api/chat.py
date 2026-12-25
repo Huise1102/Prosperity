@@ -229,6 +229,20 @@ async def chat(req: ChatRequest) -> StreamingResponse:
         md_notice = _markdown_size_notice(req.input, history)
         if md_notice:
             messages.append(ChatMessage(role="system", content=md_notice))
+        # 「写一个程序」不是聊天题：产出物必须落在工作区里，否则没法运行、没法改。
+        messages.append(
+            ChatMessage(
+                role="system",
+                content=(
+                    "【产出物落盘】用户要「写一个程序 / 脚本 / 游戏 / 页面 / 工具」时：\n"
+                    "1. 用 write_file 把完整代码写进工作区（自己取合适的文件名），"
+                    "不能只在回复里贴代码——那样用户既跑不了也改不了。\n"
+                    "2. 用户说「运行」：先用 write_file 落盘，再 run_shell 执行 `python 文件名`；"
+                    "禁止把整段代码塞进 `python -c`（超过 2000 字符会直接失败）。\n"
+                    "3. 落盘后回给用户：文件路径 + 一行运行命令；需要依赖（如 pygame）就说明安装方式。"
+                ),
+            )
+        )
     if summary_text:
         messages.append(
             ChatMessage(
