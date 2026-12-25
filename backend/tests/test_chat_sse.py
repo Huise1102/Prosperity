@@ -142,7 +142,7 @@ providers:
 
         assert types[0] == "start"
         assert "tool_call" in types and "tool_result" in types
-        assert types[-2:] == ["usage", "end"]
+        assert types[-3:] == ["usage", "trace", "end"]
 
         call = next(e for e in events if e["type"] == "tool_call")
         assert call["name"] == "calc" and call["id"] == "call_abc"
@@ -155,6 +155,16 @@ providers:
         assert usage["prompt_tokens"] == 51                    # 11 + 40，跨步累加
         assert usage["completion_tokens"] == 16
         assert events[-1]["reason"] == "stop"
+
+        # 每条回答带一份执行轨迹：上下文装配 + 两轮模型调用 + 一次工具执行
+        trace = next(e for e in events if e["type"] == "trace")["trace"]
+        node_names = [n["node"] for n in trace["nodes"]]
+        assert node_names[0] == "context"
+        assert node_names.count("model_call") == 2
+        assert node_names.count("tool_call") == 1
+        assert trace["steps"] == 2 and trace["tool_calls"] == 1
+        tool_node = next(n for n in trace["nodes"] if n["node"] == "tool_call")
+        assert tool_node["input"]["name"] == "calc" and tool_node["output"]["ok"] is True
 
     # 上游收到两次请求，第二次带着 assistant.tool_calls 与 tool 回填
     assert len(MockVLLM.requests) == 2
@@ -169,6 +179,9 @@ providers:
     messages = get_store().messages(session_id)
     assert [m["role"] for m in messages] == ["user", "assistant"]
     assert "42" in messages[-1]["content"]
+    # 刷新会话再看，轨迹跟着回答一起回来了
+    assert messages[-1]["trace"]["trace_id"] == trace["trace_id"]
+    assert [n["node"] for n in messages[-1]["trace"]["nodes"]][0] == "context"
 
 
 def test_at_mention_injects_file_context(mock_backend, tmp_path, monkeypatch):
