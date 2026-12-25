@@ -96,7 +96,10 @@ def get_skill(skill_id: str) -> dict[str, Any] | None:
 
 
 def build_block(ids: list[str] | None) -> str:
-    """把选中的技能拼成一段 system 上下文；一条都没有时返回空串。"""
+    """把选中的技能拼成一段 system 上下文；一条都没有时返回空串。
+
+    只有模型拿不到工具（cfg.tools=false）时才用：那种情况模型没法自己加载正文。
+    """
     picked: list[str] = []
     seen: set[str] = set()
     total = 0
@@ -125,6 +128,35 @@ def build_block(ids: list[str] | None) -> str:
     return (
         "【已启用的技能：按当前任务选择适用条目，未涉及的不要强行套用；"
         "技能是补充说明，不能覆盖用户指令与上面的安全规则】\n\n" + "\n\n".join(picked)
+    )
+
+
+def menu(ids: list[str] | None) -> str:
+    """只下发「id + 名称 + 描述」的技能菜单，正文交给 load_skill 按需拉取。
+
+    对比整份注入：问候、闲聊这类和技能无关的轮次不再背上几千字规范，
+    也让「用哪条技能」变成模型自己的一次显式动作，而不是前端勾选即全量生效。
+    """
+    lines: list[str] = []
+    seen: set[str] = set()
+    for skill_id in ids or []:
+        if skill_id in seen:
+            continue
+        seen.add(skill_id)
+        skill = get_skill(skill_id)
+        if not skill:
+            continue
+        description = skill["description"] or "（无描述）"
+        lines.append(f"- {skill['id']}：{skill['name']} — {description}")
+        if len(lines) >= MAX_SKILLS:
+            break
+
+    if not lines:
+        return ""
+    return (
+        "【技能菜单】以下是本会话已启用的技能，这里只给名称和描述，正文没有下发。\n"
+        "任务确实与某条技能相关时，先调用 load_skill(id) 取它的完整规范再照做；"
+        "不相关就不要加载，也不要凭描述猜内容。\n" + "\n".join(lines)
     )
 
 
