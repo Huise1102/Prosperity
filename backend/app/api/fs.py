@@ -73,9 +73,27 @@ def info() -> dict:
         "root": str(root),
         "name": root.name or str(root),
         "exists": root.is_dir(),
+        "recent": workspace.recent(),
         "deny_dirs": sorted(workspace.DENY_DIRS),
         "max_text_bytes": MAX_TEXT_BYTES,
     }
+
+
+@router.post("/fs/workspace")
+def switch_workspace(payload: dict) -> dict:
+    """切换工作区：换一个目录继续干活（工具、文件树、自动检查都跟着换）。
+
+    只改「根」这一个状态：路径规则、黑名单、越界判断全部继续走 `core/workspace`，
+    所以切换后不存在「旧工作区的路径还能读到」这种半切换状态。
+    """
+    raw = str(payload.get("path") or "").strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail="缺少 path")
+    try:
+        workspace.set_root(raw)
+    except ValueError as exc:
+        raise _fail(exc, 400) from None
+    return info()
 
 
 @router.get("/fs/tree")
