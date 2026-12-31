@@ -54,6 +54,8 @@ export interface DesktopBridge {
   edit: (action: "undo" | "redo" | "cut" | "copy" | "paste" | "selectAll") => void;
   windowAction: (action: "minimize" | "maximize" | "fullscreen" | "devtools" | "close") => void;
   openDoc: (which: "readme" | "plan") => void;
+  /** 弹系统原生「选择文件夹」框，取消返回 null（只有桌面壳有） */
+  chooseDirectory?: (defaultPath?: string) => Promise<string | null>;
 }
 
 declare global {
