@@ -35,6 +35,22 @@ ipcMain.on("win:close", (event) => {
   BrowserWindow.fromWebContents(event.sender)?.close();
 });
 
+// 切换工作区：弹系统原生的「选择文件夹」对话框（与资源管理器一致，支持新建文件夹）
+ipcMain.handle("dialog:choose-directory", async (event, defaultPath) => {
+  const target = BrowserWindow.fromWebContents(event.sender);
+  const options = {
+    title: "选择工作区文件夹",
+    buttonLabel: "选择文件夹",
+    defaultPath: typeof defaultPath === "string" && defaultPath ? defaultPath : undefined,
+    properties: ["openDirectory", "createDirectory"],
+  };
+  const result = target
+    ? await dialog.showOpenDialog(target, options)
+    : await dialog.showOpenDialog(options);
+  if (result.canceled || !result.filePaths.length) return null;
+  return result.filePaths[0];
+});
+
 // 自绘菜单栏用：编辑类走 webContents 的原生编辑命令
 ipcMain.on("app:edit", (event, action) => {
   const wc = event.sender;
