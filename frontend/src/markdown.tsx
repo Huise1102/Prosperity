@@ -1,10 +1,51 @@
-import { Fragment } from "react";
+import { Fragment, useState } from "react";
 import type { ReactNode } from "react";
 
 /**
  * 极简 Markdown 渲染：代码块 / 标题 / 列表 / 引用 / 粗体 / 行内代码 / 链接。
  * 刻意不引第三方库——渲染逻辑只有几十行，且完全不使用 innerHTML（无 XSS 面）。
  */
+
+// 超过这么多行的代码块默认收起：模型动不动贴一百多行，正文会被淹掉
+const FOLD_OVER_LINES = 6;
+
+function CodeBlock({ code, lang }: { code: string; lang: string }) {
+  const lines = code ? code.split("\n").length : 0;
+  const foldable = lines > FOLD_OVER_LINES;
+  // null = 还没手动点过，跟着行数自动决定；点过之后以用户为准
+  const [manual, setManual] = useState<boolean | null>(null);
+  const collapsed = manual === null ? foldable : !manual;
+
+  if (!foldable) {
+    return (
+      <pre className="code">
+        <code>{code}</code>
+        {lang ? <span className="code-lang">{lang}</span> : null}
+      </pre>
+    );
+  }
+
+  return (
+    <div className={`code-fold${collapsed ? "" : " open"}`}>
+      <button
+        className="code-fold-head"
+        onClick={() => setManual(collapsed)}
+        title={collapsed ? "展开代码" : "收起代码"}
+      >
+        <span className="code-fold-caret">{collapsed ? "▸" : "▾"}</span>
+        <span className="code-fold-title">
+          {lang || "代码"} · {lines} 行 · {code.length} 字符
+        </span>
+        <span className="code-fold-hint">{collapsed ? "展开" : "收起"}</span>
+      </button>
+      {collapsed ? null : (
+        <pre className="code">
+          <code>{code}</code>
+        </pre>
+      )}
+    </div>
+  );
+}
 
 const INLINE_RE = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\*[^*\n]+\*)|\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g;
 
@@ -57,12 +98,7 @@ export function Markdown({ text, streaming }: { text: string; streaming?: boolea
         i += 1;
       }
       i += 1;
-      blocks.push(
-        <pre className="code" key={`b${key++}`}>
-          <code>{buf.join("\n")}</code>
-          {lang ? <span className="code-lang">{lang}</span> : null}
-        </pre>,
-      );
+      blocks.push(<CodeBlock key={`b${key++}`} code={buf.join("\n")} lang={lang} />);
       continue;
     }
 
