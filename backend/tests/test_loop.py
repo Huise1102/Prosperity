@@ -513,6 +513,80 @@ async def test_oversize_shell_command_nudges_to_write_file(monkeypatch):
     assert any(m.role == "system" and "命令过长" in m.content for m in second)
 
 
+def test_wants_run_only_for_execute_requests():
+    """「运行」= 现在就去执行；问方法、澄清、已经跑过都不算。"""
+    def hist(text: str) -> list[ChatMessage]:
+        return [ChatMessage(role="user", content=text)]
+
+    assert loop._wants_run(hist("运行"))
+    assert loop._wants_run(hist("运行一下"))
+    assert loop._wants_run(hist("再跑一下"))
+    assert not loop._wants_run(hist("怎么运行这个项目"))
+    assert not loop._wants_run(hist("为什么跑不起来？"))
+    assert not loop._wants_run(hist("写一个贪吃蛇"))
+    # 实测误伤：这句话是在澄清，不是在要求再跑一次
+    assert not loop._wants_run(hist("没有，运行成功了我自己关掉了而已，但是有个问题"))
+    assert not loop._wants_run(hist("刚才运行过了"))
+
+
+async def test_gui_window_closed_is_not_env_problem(monkeypatch):
+    """用户关掉图形窗口后的报错不能被诊断成「环境坏了」。"""
+    fake = patch(monkeypatch, FakeProvider([
+        [
+            ToolCall(id="c1", name="run_shell", args='{"command": "python snake_game.py"}'),
+            End(reason="tool_calls"),
+        ],
+        [TextDelta("窗口已关闭，游戏已退出。"), End(reason="stop")],
+    ]))
+
+    async def fake_call(name, args):
+        return True, (
+            '$ python snake_game.py\n(exit=1, cwd=.)\n'
+            '_tkinter.TclError: invalid command name ".!canvas"'
+        )
+
+    monkeypatch.setattr(loop.tools, "call", fake_call)
+    trace = Trace(run_id="r", session_id="s", model="test-model")
+
+    await collect(make_cfg(max_steps=4), [ChatMessage(role="user", content="运行一下")], trace=trace)
+
+    assert any(
+        n["node"] == "guard" and n["input"].get("reason") == "gui_closed" for n in trace.nodes
+    )
+    second = fake.calls[1][0]
+    assert any(m.role == "system" and "不是环境问题" in m.content for m in second)
+
+
+async def test_run_guard_requires_real_execution(monkeypatch):
+    """用户说「运行」，模型只贴命令不执行 → 打回一轮，要求真调 run_shell。"""
+    fake = patch(monkeypatch, FakeProvider([
+        [TextDelta("运行命令如下：\npython snake_game.py"), End(reason="stop")],
+        [
+            ToolCall(id="c1", name="run_shell", args='{"command": "python snake_game.py"}'),
+            End(reason="tool_calls"),
+        ],
+        [TextDelta("已执行，退出码 0。"), End(reason="stop")],
+    ]))
+
+    async def fake_call(name, args):
+        return True, "$ python snake_game.py\n(exit=0)"
+
+    monkeypatch.setattr(loop.tools, "call", fake_call)
+    trace = Trace(run_id="r", session_id="s", model="test-model")
+
+    events = await collect(
+        make_cfg(max_steps=4), [ChatMessage(role="user", content="运行")], trace=trace
+    )
+
+    assert any(
+        n["node"] == "guard" and n["input"].get("reason") == "run" for n in trace.nodes
+    )
+    assert kinds(events).count("text_reset") == 1
+    nudge = "".join(m.content for m in fake.calls[1][0] if m.role == "system")
+    assert "没有成功执行任何命令" in nudge
+    assert events[-1].reason == "stop"
+
+
 def test_asks_clarification_skips_hard_data():
     """追问句才放过实时取证闸；已经在报数据的、或者没在问句的，不算追问。"""
     assert loop.asks_clarification("请问你在哪个城市或地区？")
