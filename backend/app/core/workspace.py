@@ -19,6 +19,12 @@ from .config import REPO_ROOT
 STATE_FILE = REPO_ROOT / "data" / "workspace.json"
 RECENT_MAX = 6
 
+
+def _state_file() -> Path:
+    """状态文件路径；测试用 `HARNESS_WORKSPACE_STATE` 指到临时目录，别动用户真实状态。"""
+    raw = (os.environ.get("HARNESS_WORKSPACE_STATE") or "").strip()
+    return Path(raw) if raw else STATE_FILE
+
 # 不扫、不读的目录：体积大且对模型没用，扫一遍能把界面卡死
 DENY_DIRS = {
     ".git",
@@ -40,15 +46,15 @@ MAX_READ_BYTES = 200_000
 
 def _load_state() -> dict:
     try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return json.loads(_state_file().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
 
 
 def _save_state(state: dict) -> None:
     try:
-        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        _state_file().parent.mkdir(parents=True, exist_ok=True)
+        _state_file().write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError:
         pass
 
@@ -66,9 +72,12 @@ def root() -> Path:
 
 
 def recent() -> list[str]:
-    """最近切换过的工作区（新的在前），给前端「切换」弹窗做快捷入口。"""
+    """最近切换过的工作区（新的在前），给前端「切换」弹窗做快捷入口。
+
+    只回还存在的目录：临时目录被删掉后不该继续出现在列表里点进去报错。
+    """
     items = _load_state().get("recent") or []
-    return [str(p) for p in items if isinstance(p, str)]
+    return [str(p) for p in items if isinstance(p, str) and Path(p).is_dir()]
 
 
 def load_state() -> None:
