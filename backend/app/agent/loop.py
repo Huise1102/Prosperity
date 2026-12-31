@@ -248,6 +248,41 @@ OVERSIZE_NUDGE = (
     "不要改成「让用户自己保存再运行」，也不要把代码截短重试：\n"
     "先用 write_file 把完整代码写成文件，再用 run_shell 执行 `python 文件名`。"
 )
+# 图形程序被用户关掉窗口后的收尾报错：这是正常退出痕迹，不是环境坏了。
+# 实测模型把它当「Tkinter 没装好」，让用户重装 Python——完全错误的诊断。
+GUI_CLOSED_MARKS = (
+    "invalid command name",
+    "has been destroyed",
+    "application has been destroyed",
+    "window has been destroyed",
+    "can't invoke",
+)
+GUI_CLOSED_NUDGE = (
+    "【系统检查】这次运行的报错是「窗口已被关闭」（invalid command name / has been destroyed），"
+    "它是用户关掉图形窗口后 turtle 继续绘图导致的，不是环境问题，也不是代码 bug。\n"
+    "不要建议重装 Python / Tkinter，也不要再跑一次；直接说「窗口已关闭、游戏已退出」，"
+    "然后把话题交还给用户真正问的问题。"
+)
+# 执行闸：用户说「运行」时，模型经常只把命令贴出来就收尾。
+# 实测贪吃蛇写完、用户回「运行」，模型回一句「运行命令如下 python snake_game.py」，
+# 一次 run_shell 都没调——用户看到的是「没跑」。
+RUN_WORDS = ("运行", "跑一下", "跑起来", "跑一眼", "执行一下", "执行看看", "启动一下", "试一试")
+# 这些词说明用户是在问「怎么运行 / 为什么跑不起来」，不是让你现在执行
+RUN_ASK_WORDS = ("怎么", "如何", "为什么", "能否", "能不能", "可以吗", "吗", "?", "？")
+# 澄清/否定/已经跑过：句子里出现「运行」也不是指令
+RUN_NOT_NOW_WORDS = (
+    "没有", "不是", "已经", "成功", "关掉", "关了", "刚才", "上次", "不需要", "别跑",
+)
+# 超过这个长度基本是在讨论问题，不是「现在去跑」的短指令
+RUN_MAX_CHARS = 20
+RUN_NUDGE = (
+    "【系统检查】用户要你「运行」，但你这一轮没有成功执行任何命令，只把命令贴给了用户。\n"
+    "现在必须这么做：\n"
+    "1) 用 run_shell 真正执行（相对路径直接用文件名，如 `python snake_game.py`）；\n"
+    "2) 有窗口的程序（turtle / pygame / tkinter）会占住前台，30 秒后会被终止——"
+    "真跑了被终止就如实说明，并告诉用户在本机终端运行 `python 文件名`；\n"
+    "3) 禁止只说「您可以运行此文件」却不调用工具，也禁止假称已经运行。"
+)
 # 任务清单提醒：工具结果会被上下文清理抹掉，所以清单每轮按需补回 prompt。
 PLAN_NOTE = (
     "【当前任务清单】\n{body}\n"
@@ -283,6 +318,26 @@ def _wants_create(history: list[ChatMessage]) -> bool:
         return any(w in text for w in CREATE_INTENT_WORDS) and any(
             n in text for n in CREATE_NOUNS
         )
+    return False
+
+
+def _wants_run(history: list[ChatMessage]) -> bool:
+    """最后一条 user 消息是不是「现在就去执行」。
+
+    实测误伤：用户说「没有，运行成功了我自己关掉了而已，但是有个问题」是在澄清，
+    句子里有「运行」不等于让你再跑一次——所以长句、否定、已跑过的都不算。
+    """
+    for msg in reversed(history):
+        if msg.role != "user":
+            continue
+        text = msg.content.strip()
+        if not text or len(text) > RUN_MAX_CHARS:
+            return False
+        if not any(w in text for w in RUN_WORDS):
+            return False
+        if any(w in text for w in RUN_ASK_WORDS):
+            return False
+        return not any(w in text for w in RUN_NOT_NOW_WORDS)
     return False
 
 
@@ -387,9 +442,12 @@ async def run_turn(
     total = Usage()
     finish = "stop"
     wrote = False        # 本轮有没有写工具真正成功
+    ran = False          # 本轮有没有 run_shell 真正跑成功
     fetched = False      # 本轮有没有成功抓到网页正文
     nudged = 0           # 强制纠正轮已用次数（只兜一次，避免死循环）
     create_nudged = 0    # 新建产出物未落盘的纠正已用次数
+    run_nudged = 0       # 说「运行」却没执行的纠正已用次数
+    gui_nudged = 0       # 「窗口已关闭」被误诊成环境问题的纠正已用次数
     oversize_nudged = 0  # run_shell 命令过长的纠正已用次数
     weather_nudged = 0   # 实时信息强制取证已用次数
     repeat_nudged = 0    # 重复回答纠正已用次数
@@ -416,6 +474,7 @@ async def run_turn(
         calls: list[tuple[str, ToolCall]] = []
         failed = False
         oversized = False     # 本轮是否出现「run_shell 命令过长」的失败
+        gui_closed = False    # 本轮 run_shell 的报错是不是「窗口已被关闭」
         round_finish = ""
         round_ttft = 0
 
@@ -481,6 +540,16 @@ async def run_turn(
                     history.append(ChatMessage(role="assistant", content=said))
                     yield TextReset(reason="create")
                 history.append(ChatMessage(role="system", content=CREATE_NUDGE))
+                continue
+            # 执行闸：用户说「运行」，却一次命令都没真跑，只把命令贴给用户 → 打回，要求真执行。
+            if cfg.tools and not ran and run_nudged == 0 and _wants_run(history):
+                run_nudged += 1
+                trace.add("guard", input={"reason": "run", "round": step},
+                          output={"action": "retry"})
+                if said:
+                    history.append(ChatMessage(role="assistant", content=said))
+                    yield TextReset(reason="run")
+                history.append(ChatMessage(role="system", content=RUN_NUDGE))
                 continue
             # 实时信息闸：没有成功 fetch 过正文就结束 → 强制再取证一轮。
             # 但在向用户追问缺失参数（如「你是哪个城市」）时不能触发：
@@ -570,6 +639,11 @@ async def run_turn(
                 )
                 if ok and tc.name in tools.WRITE_TOOLS:
                     wrote = True
+                if ok and tc.name == "run_shell":
+                    ran = True
+                # 窗口被用户关掉：报错是真的，但原因不是环境问题，单独提示一次
+                if tc.name == "run_shell" and any(m in out for m in GUI_CLOSED_MARKS):
+                    gui_closed = True
                 # 超长命令被拒：记下来，这一批跑完提示它改成「先落盘再执行」
                 if not ok and tc.name == "run_shell" and "命令过长" in out:
                     oversized = True
@@ -619,6 +693,12 @@ async def run_turn(
             trace.add("guard", input={"reason": "oversize", "round": step},
                       output={"action": "retry"})
             history.append(ChatMessage(role="system", content=OVERSIZE_NUDGE))
+        # 窗口被关掉：把「这不是环境问题」讲清楚，避免它让用户重装 Python
+        if gui_closed and gui_nudged == 0:
+            gui_nudged += 1
+            trace.add("guard", input={"reason": "gui_closed", "round": step},
+                      output={"action": "retry"})
+            history.append(ChatMessage(role="system", content=GUI_CLOSED_NUDGE))
         # 诊断回灌：本轮真的写了文件 → 跑一次仓库声明的检查命令。
         # 每轮只跑一次（避免「改-查-改-查」耗光步数），只读权限下不执行。
         if wrote and not checked and permission != "readonly":
@@ -661,7 +741,7 @@ async def run_turn(
             "fetched": fetched,
             "guards": (
                 nudged + weather_nudged + repeat_nudged + digits_nudged
-                + place_nudged + create_nudged + oversize_nudged
+                + place_nudged + create_nudged + oversize_nudged + run_nudged + gui_nudged
             ),
             "prompt_tokens": total.prompt_tokens,
             "completion_tokens": total.completion_tokens,
