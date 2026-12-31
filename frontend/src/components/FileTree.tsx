@@ -108,18 +108,6 @@ export function FileTree({ rootName, activePath, refreshKey, onOpen, onWorkspace
     return () => clearTimeout(timer);
   }, [query]);
 
-  const openPicker = useCallback(async () => {
-    setPicker(true);
-    setSwitchErr("");
-    try {
-      const ws = await fetchWorkspace();
-      setRecent(ws.recent || []);
-      setPathInput(ws.root);
-    } catch {
-      setRecent([]);
-    }
-  }, []);
-
   const doSwitch = useCallback(
     async (path: string) => {
       const target = path.trim();
@@ -144,6 +132,45 @@ export function FileTree({ rootName, activePath, refreshKey, onOpen, onWorkspace
     },
     [load, onWorkspaceSwitched, switching],
   );
+
+  // 切换工作区：桌面壳直接弹系统原生「选择文件夹」，取消或浏览器环境才退回自研弹窗
+  const openPicker = useCallback(async () => {
+    const pick = window.desktop?.chooseDirectory;
+    if (pick) {
+      try {
+        const chosen = await pick();
+        if (chosen) {
+          await doSwitch(chosen);
+          return;
+        }
+      } catch {
+        /* 原生框不可用就退回弹窗 */
+      }
+    }
+    setPicker(true);
+    setSwitchErr("");
+    try {
+      const ws = await fetchWorkspace();
+      setRecent(ws.recent || []);
+      setPathInput(ws.root);
+    } catch {
+      setRecent([]);
+    }
+  }, [doSwitch]);
+
+  const browse = useCallback(async () => {
+    const pick = window.desktop?.chooseDirectory;
+    if (!pick) return;
+    try {
+      const chosen = await pick(pathInput || undefined);
+      if (chosen) {
+        setPathInput(chosen);
+        await doSwitch(chosen);
+      }
+    } catch (exc) {
+      setSwitchErr(String(exc instanceof Error ? exc.message : exc));
+    }
+  }, [doSwitch, pathInput]);
 
   const toggle = (path: string) => {
     setExpanded((prev) => {
@@ -279,7 +306,7 @@ export function FileTree({ rootName, activePath, refreshKey, onOpen, onWorkspace
             </div>
             <p className="ws-picker-hint">
               换一个目录继续干活：文件树、文件工具、自动检查都会跟着换根。切换后建议新建一个会话，
-              免得旧会话的上下文还指着原来的项目。
+              免得旧会话的上下文还指着原来的项目。桌面版点左上角会直接弹系统文件夹选择框。
             </p>
             <label className="ws-picker-label" htmlFor="ws-path">
               目录绝对路径
@@ -303,6 +330,11 @@ export function FileTree({ rootName, activePath, refreshKey, onOpen, onWorkspace
                 {switching ? "切换中…" : "切换"}
               </button>
             </div>
+            {window.desktop?.chooseDirectory ? (
+              <button className="btn-ghost tiny ws-browse" onClick={() => void browse()}>
+                打开系统文件夹选择框…
+              </button>
+            ) : null}
             {switchErr ? <div className="ws-picker-error">{switchErr}</div> : null}
             {recent.length ? (
               <>
