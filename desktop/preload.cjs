@@ -9,4 +9,6 @@ contextBridge.exposeInMainWorld("desktop", {
   edit: (action) => ipcRenderer.send("app:edit", action),
   windowAction: (action) => ipcRenderer.send("app:window", action),
   openDoc: (which) => ipcRenderer.send("app:open-doc", which),
+  /** 弹系统原生「选择文件夹」框；取消返回 null */
+  chooseDirectory: (defaultPath) => ipcRenderer.invoke("dialog:choose-directory", defaultPath),
 });
